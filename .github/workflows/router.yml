@@ -24,6 +24,7 @@ on:
       - desktop-ci
       - hmh-release
       - cu-release
+      - desktop-ci
 
 jobs:
   guard:
@@ -240,4 +241,37 @@ jobs:
     with:
       repository: ${{ needs.guard.outputs.repository }}
       sha: ${{ needs.guard.outputs.sha }}
+      params_json: ${{ needs.guard.outputs.params_json }}
+
+  # 提交时跨平台单测(2026-11-18:hmd win 不兼容测试流到发版才爆,此后每 push 双平台跑单测)
+  # 两条腿各自回写 commit status(factory/windows-test|factory/macos-test)、失败各自企微播报;
+  # 不设分支保护,红=软门禁告警,不阻塞直提。
+  desktop-ci-win:
+    needs: guard
+    if: github.event.action == 'desktop-ci'
+    uses: ./.github/workflows/windows-test.yml
+    secrets: inherit
+    with:
+      repository: ${{ needs.guard.outputs.repository }}
+      sha: ${{ needs.guard.outputs.sha }}
+      ref_name: ${{ needs.guard.outputs.ref_name }}
+      actor: ${{ needs.guard.outputs.actor }}
+      event_name: ${{ needs.guard.outputs.event_name }}
+      commit_msg: ${{ needs.guard.outputs.commit_msg }}
+      commit_author: ${{ needs.guard.outputs.commit_author }}
+      params_json: ${{ needs.guard.outputs.params_json }}
+
+  desktop-ci-mac:
+    needs: guard
+    if: github.event.action == 'desktop-ci'
+    uses: ./.github/workflows/macos-test.yml
+    secrets: inherit
+    with:
+      repository: ${{ needs.guard.outputs.repository }}
+      sha: ${{ needs.guard.outputs.sha }}
+      ref_name: ${{ needs.guard.outputs.ref_name }}
+      actor: ${{ needs.guard.outputs.actor }}
+      event_name: ${{ needs.guard.outputs.event_name }}
+      commit_msg: ${{ needs.guard.outputs.commit_msg }}
+      commit_author: ${{ needs.guard.outputs.commit_author }}
       params_json: ${{ needs.guard.outputs.params_json }}

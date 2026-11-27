@@ -1,0 +1,138 @@
+name: pipeline/macos-test
+
+# macOS 单测腿(2026-11-18 新增:私有仓 macOS 10x 计费 → 工厂免费;
+# hmd 等 npm/pnpm 仓的提交时跨平台 CI 用,与 windows-test 同构)
+#
+# params_json schema(与 windows-test 对齐):
+# {
+#   "node": "22",
+#   "pnpm_version": "9",
+#   "pm": "npm",                            # 可选;缺省 pnpm。npm 仓用 npm ci + npm run
+#   "scripts": ["typecheck","test"],
+#   "status_context": "factory/macos-test",
+#   "timeout": 30,
+#   "notify": {"start": false, "finish": "failure"}
+# }
+on:
+  workflow_call:
+    inputs:
+      repository:
+        type: string
+        required: true
+      sha:
+        type: string
+        required: true
+      ref_name:
+        type: string
+        default: ""
+      actor:
+        type: string
+        default: ""
+      event_name:
+        type: string
+        default: ""
+      commit_msg:
+        type: string
+        default: ""
+      commit_author:
+        type: string
+        default: ""
+      params_json:
+        type: string
+        default: "{}"
+
+concurrency:
+  group: macos-test-${{ inputs.repository }}-${{ inputs.ref_name || inputs.sha }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: build + test on macos-latest
+    runs-on: macos-latest
+    timeout-minutes: ${{ fromJSON(inputs.params_json).timeout || 30 }}
+    steps:
+      - name: Checkout factory repo (local action dependency)
+        uses: actions/checkout@v4
+      - name: Report pending
+        uses: ./.github/actions/report-status
+        with:
+          token: ${{ secrets.FACTORY_PAT }}
+          repository: ${{ inputs.repository }}
+          sha: ${{ inputs.sha }}
+          state: pending
+          context: ${{ fromJSON(inputs.params_json).status_context || 'factory/macos-test' }}
+          description: "macos test started"
+
+      - uses: ./.github/actions/checkout-private
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ inputs.sha }}
+          token: ${{ secrets.FACTORY_PAT }}
+          fetch-depth: "1"
+
+      - name: Setup pnpm
+        if: ${{ fromJSON(inputs.params_json).pm != 'npm' }}
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ fromJSON(inputs.params_json).pnpm_version || '9' }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ fromJSON(inputs.params_json).node || '22' }}
+          cache: ${{ fromJSON(inputs.params_json).pm == 'npm' && 'npm' || 'pnpm' }}
+
+      - name: Install deps
+        env:
+          PARAMS: ${{ inputs.params_json }}
+        run: |
+          if [[ "$(jq -r '.pm // "pnpm"' <<< "$PARAMS")" == "npm" ]]; then
+            npm ci
+          else
+            pnpm install --frozen-lockfile
+          fi
+
+      - name: Run scripts
+        env:
+          PARAMS: ${{ inputs.params_json }}
+        run: |
+          set -euo pipefail
+          PM=$(jq -r '.pm // "pnpm"' <<< "$PARAMS")
+          while IFS= read -r s; do
+            s="${s#"${s%%[![:space:]]*}"}"
+            s="${s%"${s##*[![:space:]]}"}"
+            [[ -n "$s" ]] || continue
+            if [[ "$PM" == "npm" ]]; then
+              echo "== npm run $s =="
+              npm run $s
+            else
+              echo "== pnpm $s =="
+              pnpm $s
+            fi
+          done < <(jq -r '.scripts[]?' <<< "$PARAMS")
+
+      - name: Report result
+        if: always()
+        uses: ./.github/actions/report-status
+        with:
+          token: ${{ secrets.FACTORY_PAT }}
+          repository: ${{ inputs.repository }}
+          sha: ${{ inputs.sha }}
+          state: ${{ job.status == 'success' && 'success' || 'failure' }}
+          context: ${{ fromJSON(inputs.params_json).status_context || 'factory/macos-test' }}
+          description: "macos test: ${{ job.status }}"
+
+      - name: Notify finish
+        if: ${{ always() && fromJSON(inputs.params_json).notify.finish != 'never' && (fromJSON(inputs.params_json).notify.finish == 'always' || job.status != 'success') }}
+        uses: ./.github/actions/wecom-notify
+        with:
+          webhook_url: ${{ secrets.WECOM_WEBHOOK_URL }}
+          content: |
+            **[${{ job.status == 'success' && 'OK' || 'FAIL' }}] ${{ inputs.repository }} macos-test ${{ job.status }}**
+
+            > **Event**: `${{ inputs.event_name }}` · **Actor**: @${{ inputs.actor }}
+            > **Commit**: `${{ inputs.sha }}` — ${{ inputs.commit_msg }}
+            > **Author**: @${{ inputs.commit_author }}
+
+            - 分支: `${{ inputs.ref_name }}`
+            - 链接: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

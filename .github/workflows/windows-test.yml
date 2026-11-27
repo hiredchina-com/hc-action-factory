@@ -7,6 +7,7 @@ name: pipeline/windows-test
 #   "node": "20",
 #   "pnpm_version": "9",
 #   "scripts": ["-r build","-r test"],      # 依次执行 pnpm <script>;用 "run xxx" 形式亦可
+#   "pm": "npm",                            # 可选;缺省 pnpm。npm 仓(hmd 等)用 npm ci + npm run
 #   "verify_pwsh": "<pwsh 脚本,可选>",      # 如 Windows shim 存在性校验
 #   "status_context": "factory/windows-test",
 #   "timeout": 30,
@@ -78,7 +79,7 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ fromJSON(inputs.params_json).node || '20' }}
-          cache: pnpm
+          cache: ${{ fromJSON(inputs.params_json).pm == 'npm' && 'npm' || 'pnpm' }}
 
       # windows-latest 镜像现已只带 VS 2026 (18.x),而 pnpm 9 自带的 node-gyp@10
       # 不认识 VS 18(报 unknown version "undefined"),原生模块(better-sqlite3 等)
@@ -92,8 +93,16 @@ jobs:
           npm install -g node-gyp@^12.1.0
           echo "npm_config_node_gyp=$(npm root -g)/node-gyp/bin/node-gyp.js" >> "$GITHUB_ENV"
 
-      - name: pnpm install
-        run: pnpm install --frozen-lockfile
+      - name: Install deps
+        shell: bash
+        env:
+          PARAMS: ${{ inputs.params_json }}
+        run: |
+          if [[ "$(jq -r '.pm // "pnpm"' <<< "$PARAMS")" == "npm" ]]; then
+            npm ci
+          else
+            pnpm install --frozen-lockfile
+          fi
 
       - name: Run scripts
         shell: bash
@@ -101,6 +110,7 @@ jobs:
           PARAMS: ${{ inputs.params_json }}
         run: |
           set -euo pipefail
+          PM=$(jq -r '.pm // "pnpm"' <<< "$PARAMS")
           # 逐行读取,不能用 for + 词分割:supports 多词 entry(如 "-r build"),
           # 词分割会把它拆成 "-r" 和 "build" 两条错误命令。
           # 另外必须剥 \r:Git Bash 下 jq→read 链路实测会给行尾带 \r,
@@ -110,8 +120,13 @@ jobs:
             s="${s#"${s%%[![:space:]]*}"}"
             s="${s%"${s##*[![:space:]]}"}"
             [[ -n "$s" ]] || continue
-            echo "== pnpm $s =="
-            pnpm $s
+            if [[ "$PM" == "npm" ]]; then
+              echo "== npm run $s =="
+              npm run $s
+            else
+              echo "== pnpm $s =="
+              pnpm $s
+            fi
           done < <(jq -r '.scripts[]?' <<< "$PARAMS")
 
       - name: Verify (pwsh)
