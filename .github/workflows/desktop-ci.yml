@@ -9,7 +9,7 @@ name: pipeline/desktop-ci
 # {
 #   "node": "22",                         # 默认 22
 #   "scripts": ["typecheck","test"],      # 依次 npm run
-#   "install": "npm ci && npm run prepare:runtime",   # 可选,覆盖默认安装链
+#   "install": "npm ci && npm run prepare:runtime && npm run prepare:hm-server",   # 可选,覆盖默认安装链
 #   "os": ["ubuntu-latest","windows-latest"],         # 可选,默认双 OS
 #   "status_context": "factory/desktop-ci",
 #   "timeout": 30,
@@ -91,7 +91,7 @@ jobs:
           ELECTRON_MIRROR: https://npmmirror.com/mirrors/electron/
         run: |
           set -euo pipefail
-          INSTALL=$(jq -r '.install // "npm ci && npm run prepare:runtime"' <<< "$PARAMS")
+          INSTALL=$(jq -r '.install // "npm ci && npm run prepare:runtime && npm run prepare:hm-server"' <<< "$PARAMS")
           echo "== $INSTALL =="
           eval "$INSTALL"
 
