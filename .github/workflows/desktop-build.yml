@@ -101,6 +101,10 @@ jobs:
       # E2E 只跑 arm64(x64 在 arm64 runner 上无 Rosetta 保证;x64 链由打包门禁+真机 E2E 覆盖)
       - name: E2E tests (真实应用冷启动全链路;仅 mac——win runner GUI 会话不确定)
         if: ${{ matrix.arch == 'arm64' }}
+        # 真云用例无 skip 契约:runner 无 hc-hw 重铸通道,admin saas token 由 secret 注入
+        # (30 天 JWT,test-e2e/admin-saas-token.cjs 本地校验主体/scope/有效期;到期需轮换)
+        env:
+          HMD_E2E_SAAS_TOKEN: ${{ secrets.HMD_E2E_SAAS_TOKEN }}
         run: npm run test:e2e
       # dist-mac.mjs:electron-builder zip target(产 .app+zip+app-update.yml)→ 门禁
       # → staging(含 beta 首次运行脚本)→ UDZO dmg。zip=自动更新载体,dmg=人工安装面。
