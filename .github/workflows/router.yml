@@ -21,6 +21,7 @@ on:
       - shell-lint
       - sync-deps
       - desktop-build
+      - desktop-ci
       - hmh-release
       - cu-release
 
@@ -185,6 +186,21 @@ jobs:
     needs: guard
     if: github.event.action == 'sync-deps'
     uses: ./.github/workflows/sync-deps.yml
+    secrets: inherit
+    with:
+      repository: ${{ needs.guard.outputs.repository }}
+      sha: ${{ needs.guard.outputs.sha }}
+      ref_name: ${{ needs.guard.outputs.ref_name }}
+      actor: ${{ needs.guard.outputs.actor }}
+      event_name: ${{ needs.guard.outputs.event_name }}
+      commit_msg: ${{ needs.guard.outputs.commit_msg }}
+      commit_author: ${{ needs.guard.outputs.commit_author }}
+      params_json: ${{ needs.guard.outputs.params_json }}
+
+  desktop-ci:
+    needs: guard
+    if: github.event.action == 'desktop-ci'
+    uses: ./.github/workflows/desktop-ci.yml
     secrets: inherit
     with:
       repository: ${{ needs.guard.outputs.repository }}

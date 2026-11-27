@@ -1,0 +1,134 @@
+name: pipeline/desktop-ci
+
+# huntermate-desktop(Electron/npm 仓)提交级跨平台单测——win+mac/linux 双 OS 矩阵,
+# 免发版才暴露平台不兼容(v0.3.16 首发两腿全红的教训)。
+#
+# 由 router.yml 按 event_type=desktop-ci 调用;也支持 workflow_call 复用。
+#
+# params_json schema:
+# {
+#   "node": "22",                         # 默认 22
+#   "scripts": ["typecheck","test"],      # 依次 npm run
+#   "install": "npm ci && npm run prepare:runtime",   # 可选,覆盖默认安装链
+#   "os": ["ubuntu-latest","windows-latest"],         # 可选,默认双 OS
+#   "status_context": "factory/desktop-ci",
+#   "timeout": 30,
+#   "notify": {"finish": "failure"}
+# }
+on:
+  workflow_call:
+    inputs:
+      repository:
+        type: string
+        required: true
+      sha:
+        type: string
+        required: true
+      ref_name:
+        type: string
+        default: ""
+      actor:
+        type: string
+        default: ""
+      event_name:
+        type: string
+        default: ""
+      commit_msg:
+        type: string
+        default: ""
+      commit_author:
+        type: string
+        default: ""
+      params_json:
+        type: string
+        default: "{}"
+
+concurrency:
+  group: desktop-ci-${{ inputs.repository }}-${{ inputs.ref_name || inputs.sha }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: unit (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.params_json).os || fromJSON('["macos-latest","windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ fromJSON(inputs.params_json).timeout || 30 }}
+    steps:
+      - name: Checkout factory repo (local action dependency)
+        uses: actions/checkout@v4
+
+      - uses: ./.github/actions/checkout-private
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ inputs.sha }}
+          token: ${{ secrets.FACTORY_PAT }}
+          fetch-depth: "1"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ fromJSON(inputs.params_json).node || '22' }}
+          cache: npm
+
+      - name: Install + prepare
+        shell: bash
+        env:
+          PARAMS: ${{ inputs.params_json }}
+          # 单测不需要 Electron 二进制,跳过 ~100MB 下载;npmmirror 保 CN 可达
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+          ELECTRON_MIRROR: https://npmmirror.com/mirrors/electron/
+        run: |
+          set -euo pipefail
+          INSTALL=$(jq -r '.install // "npm ci && npm run prepare:runtime"' <<< "$PARAMS")
+          echo "== $INSTALL =="
+          eval "$INSTALL"
+
+      - name: Run scripts
+        shell: bash
+        env:
+          PARAMS: ${{ inputs.params_json }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r s; do
+            s="${s%$'\r'}"
+            [[ -n "$s" ]] || continue
+            echo "== npm run $s =="
+            npm run "$s"
+          done < <(jq -r '.scripts[]?' <<< "$PARAMS")
+
+      - name: Report result
+        if: always()
+        uses: ./.github/actions/report-status
+        with:
+          token: ${{ secrets.FACTORY_PAT }}
+          repository: ${{ inputs.repository }}
+          sha: ${{ inputs.sha }}
+          state: ${{ job.status == 'success' && 'success' || 'failure' }}
+          context: ${{ fromJSON(inputs.params_json).status_context || 'factory/desktop-ci' }}/${{ matrix.os }}
+          description: "desktop unit (${{ matrix.os }}): ${{ job.status }}"
+
+  finalize:
+    name: finalize (notify finish)
+    needs: [unit]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout factory repo (local action dependency)
+        uses: actions/checkout@v4
+
+      - name: Notify finish
+        if: ${{ always() && fromJSON(inputs.params_json).notify.finish != 'never' && (fromJSON(inputs.params_json).notify.finish == 'always' || needs.unit.result != 'success') }}
+        uses: ./.github/actions/wecom-notify
+        with:
+          webhook_url: ${{ secrets.WECOM_WEBHOOK_URL }}
+          content: |
+            **[${{ needs.unit.result == 'success' && 'OK' || 'FAIL' }}] ${{ inputs.repository }} desktop-ci ${{ needs.unit.result }}**
+
+            > **Event**: `${{ inputs.event_name }}` · **Actor**: @${{ inputs.actor }}
+            > **Commit**: `${{ inputs.sha }}` — ${{ inputs.commit_msg }}
+            > **Author**: @${{ inputs.commit_author }}
+
+            - 分支: `${{ inputs.ref_name }}`
+            - 链接: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
