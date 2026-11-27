@@ -22,6 +22,8 @@ name: desktop-build
 #   手动:node scripts/local-desktop-publish.mjs --run <run-id>
 #   自动:本机 launchd 常驻 watcher(--watch,plist 见 scripts/hmd-local-publish-watch.plist)
 # runner 永不直传七牛(FID-121 封禁三跑实证)、jp↔GitHub 大工件限速不可用(实测)。
+# 门禁:单元测试(全矩阵)+打包/x64 原生断言在工厂;真云 E2E(test:e2e)因
+# Cloudflare 拦海外 runner,改由发布机对同一 sha 跑通后放行(理由见 build-mac 步骤注释)。
 # 失败监控:desktop-release-watch.yml(workflow_run 瞬态重试+播报)。
 # 需要工厂仓 Secrets:FACTORY_PAT(检出私有仓)、WECOM_WEBHOOK_URL(finalize 播报)。
 # (JP_DEPLOY_SSH_KEY 仅 docker-acr-deploy 等部署链仍在用)
@@ -98,14 +100,11 @@ jobs:
           npm run build:gate
       - name: Unit tests (发版门禁)
         run: npm test
-      # E2E 只跑 arm64(x64 在 arm64 runner 上无 Rosetta 保证;x64 链由打包门禁+真机 E2E 覆盖)
-      - name: E2E tests (真实应用冷启动全链路;仅 mac——win runner GUI 会话不确定)
-        if: ${{ matrix.arch == 'arm64' }}
-        # 真云用例无 skip 契约:runner 无 hc-hw 重铸通道,admin saas token 由 secret 注入
-        # (30 天 JWT,test-e2e/admin-saas-token.cjs 本地校验主体/scope/有效期;到期需轮换)
-        env:
-          HMD_E2E_SAAS_TOKEN: ${{ secrets.HMD_E2E_SAAS_TOKEN }}
-        run: npm run test:e2e
+      # 真云 E2E 不在工厂执行(2026-11-27 实证定案):test-e2e 对生产 dev-ops 真写
+      # (建公司/切换租户/清理),GitHub 托管 runner(Azure 海外出口)被 Cloudflare
+      # managed challenge 拦截——写接口 403、切换回读不生效、清理也 403,必红且与
+      # 代码无关(本机许可出口同 sha 556b9c8 直跑 4 文件 20 用例全绿,含真写+清理)。
+      # 门禁口径:test:e2e 在发布机对同一 sha 显式跑通,才允许 local-desktop-publish。
       # dist-mac.mjs:electron-builder zip target(产 .app+zip+app-update.yml)→ 门禁
       # → staging(含 beta 首次运行脚本)→ UDZO dmg。zip=自动更新载体,dmg=人工安装面。
       - name: Build dmg + update zip
