@@ -67,6 +67,16 @@ jobs:
           token: ${{ secrets.FACTORY_PAT }}
           fetch-depth: "1"
 
+      - name: Report pending
+        uses: ./.github/actions/report-status
+        with:
+          token: ${{ secrets.FACTORY_PAT }}
+          repository: ${{ inputs.repository }}
+          sha: ${{ inputs.sha }}
+          state: pending
+          context: ${{ fromJSON(inputs.params_json).status_context || 'factory/desktop-ci' }}/${{ matrix.os }}
+          description: "desktop unit (${{ matrix.os }}): started"
+
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ fromJSON(inputs.params_json).node || '22' }}

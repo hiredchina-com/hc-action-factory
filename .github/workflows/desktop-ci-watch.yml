@@ -1,0 +1,48 @@
+name: desktop-ci-watch
+
+# huntermate-desktop 提交级 CI 触发器(工厂侧,取代私有仓 ci.yml 的自派发——
+# 私有仓 HARNESS_BOT_TOKEN 派发持续 401 而工厂自带 FACTORY_PAT 可用)。
+#
+# 幂等无状态:对 dev/main 的 HEAD sha 查 commit status,若尚不存在
+# factory/desktop-ci/* 状态则派发 desktop-ci 流水线;已有则跳过。
+# 触发频率 = schedule 周期(15min)或手动。
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout factory repo (local action dependency)
+        uses: actions/checkout@v4
+
+      - name: Poll heads and dispatch missing CI
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_PAT }}
+          PARAMS: '{"node":"22","scripts":["typecheck","test"],"timeout":30,"notify":{"finish":"failure"}}'
+        run: |
+          set -euo pipefail
+          REPO=hiredchina-com/huntermate-desktop
+          SEEN=""
+          for BR in dev main; do
+            SHA=$(gh api "repos/$REPO/commits/$BR" -q .sha)
+            case " $SEEN " in *" $SHA "*) echo "skip $BR@${SHA:0:8}: same sha as earlier branch"; continue;; esac
+            SEEN="$SEEN $SHA"
+            DONE=$(gh api "repos/$REPO/commits/$SHA/status" -q '[.statuses[] | select(.context | startswith("factory/desktop-ci"))] | length')
+            if [ "$DONE" != "0" ]; then
+              echo "skip $BR@${SHA:0:8}: desktop-ci status exists ($DONE)"
+              continue
+            fi
+            echo "dispatch $BR@${SHA:0:8}"
+            jq -nc --arg repo "$REPO" --arg sha "$SHA" --arg br "$BR" --argjson params "$PARAMS" \
+              '{event_type:"desktop-ci", client_payload:{repository:$repo, sha:$sha, ref_name:$br,
+                actor:"desktop-ci-watch", event_name:"schedule", commit_msg:"", commit_author:"",
+                params:$params}}' \
+            | gh api repos/hiredchina-com/hc-action-factory/dispatches --method POST --input -
+          done
