@@ -116,7 +116,7 @@ function zipIntact(file) {
 // 单连接 ~0.1MB/s(2026-11-15 晚高峰实测),整文件并行也只 0.3MB/s 聚合;
 // 必须分段:SEGMENTS 段 ×N 文件并发。每段独立重试,URL 老化(>480s,SAS ~605s
 // 过期见 v0.3.6 定案)或段失败即重解析。段文件攒齐后拼装机。
-const SEGMENTS = 8;
+const SEGMENTS = 16;
 
 function curlRange(url, start, end, dest) {
   return new Promise((resolve, reject) => {
@@ -164,7 +164,7 @@ async function downloadSegmented(art, signedUrl, destZip, segmentsDir) {
           fs.appendFileSync(part, fs.readFileSync(`${part}.inc`));
           fs.rmSync(`${part}.inc`);
         }
-        if (attempt >= 6) throw new Error(`段 ${i} 重试 7 次仍失败:${e.message}`);
+        if (attempt >= 12) throw new Error(`段 ${i} 重试 13 次仍失败:${e.message}`);
       }
     }
   }));
