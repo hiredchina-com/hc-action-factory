@@ -82,30 +82,22 @@ jobs:
           node --input-type=module -e "const a = await import('./scripts/vendor-superagent.mjs'); console.log('vendor-superagent import ok', typeof a.applyEnvScopePatch);"
           node --input-type=module -e "const a = await import('./scripts/prepare-runtime.mjs'); console.log('prepare-runtime import ok', typeof a.patchSubprocessEnvScopeSource);"
 
-      - name: Vitest repro (transform dump on)
+      - name: Vitest repro #1 (CRLF checkout state)
         shell: bash
-        env:
-          VITE_NODE_DEBUG_DUMP: "true"
-        run: npx vitest run test/vendor-superagent-env-scope.test.mjs test/runtime-subprocess-env-scope-patch.test.mjs --reporter=verbose || true
+        run: npx vitest run test/vendor-superagent-env-scope.test.mjs test/runtime-subprocess-env-scope-patch.test.mjs --reporter=verbose 2>&1 | tail -30 || true
 
-      - name: Dump vite-node transformed output
-        if: always()
+      - name: Force LF checkout (autocrlf off + rehash)
         shell: bash
         run: |
+          git config core.autocrlf false
+          git checkout-index -a -f
           node -e '
-          const fs = require("fs"), path = require("path");
-          const dirs = ["node_modules/.vite-node/dump"];
-          for (const d of dirs) {
-            if (!fs.existsSync(d)) { console.log("no", d); continue; }
-            for (const f of fs.readdirSync(d)) {
-              const fp = path.join(d, f);
-              const st = fs.statSync(fp);
-              if (!st.isFile()) continue;
-              console.log("==", fp, st.size);
-              const s = fs.readFileSync(fp, "utf8");
-              console.log("  head:", JSON.stringify(s.slice(0, 260)));
-              const lines = s.split("\n");
-              lines.forEach((l, i) => { if (l.length === 0 && i === 0) return; });
-              console.log("  line2:", JSON.stringify((lines[1] || "").slice(0, 120)));
-            }
+          const fs = require("fs");
+          for (const f of ["test/runtime-subprocess-env-scope-patch.test.mjs", "scripts/vendor-superagent.mjs"]) {
+            const s = fs.readFileSync(f, "utf8");
+            console.log("crlf after:", f, (s.match(/\r\n/g) || []).length);
           }'
+
+      - name: Vitest repro #2 (LF checkout state)
+        shell: bash
+        run: npx vitest run test/vendor-superagent-env-scope.test.mjs test/runtime-subprocess-env-scope-patch.test.mjs --reporter=verbose 2>&1 | tail -30 || true
