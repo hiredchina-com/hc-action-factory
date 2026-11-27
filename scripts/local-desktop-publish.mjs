@@ -443,7 +443,10 @@ async function watch() {
       const runs = ghJson('actions/runs?per_page=10').workflow_runs.filter((r) => due(r));
       for (const r of runs) {
         const legs = runHasDesktopBuildJobs(r.id);
-        if (legs.pending) continue;                // jobs 未注册,下轮再看(不标 skipped)
+        // 顺序铁律:null=非 desktop-build run(desktop-ci/windows-test 等)必须先分流;
+        // 先读 legs.pending 会 TypeError,循环首遇非构建 run 即整轮中断——2026-11-27
+        // desktop-ci 每 15min 派发后 watcher 全程空转(Cannot read properties of null)。
+        if (legs && legs.pending) continue;         // jobs 未注册,下轮再看(不标 skipped)
         if (!legs) { state.handled[r.id] = { skipped: 'non-desktop' }; saveState(state); continue; }
         if (legs.ok !== legs.legs) continue;         // 构建腿未全绿,等 release-watch 重试救活
         todo = { run: r, live: liveVersion() };
