@@ -32,6 +32,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sh } from './local-desktop-publish-command.mjs';
+import { createGithubJson } from './local-desktop-publish-github.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const FACTORY_ROOT = path.resolve(SCRIPT_DIR, '..');
@@ -76,10 +77,18 @@ const CHILD_TIMEOUT_MS = 60 * 1000;
 function shRaw(cmd, args, opts = {}) {
   return execFileSync(cmd, args, { maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], timeout: CHILD_TIMEOUT_MS, ...opts });
 }
-function ghJson(apiPath, trace) {
-  const p = apiPath.startsWith('/') ? apiPath : `/repos/${REPO}/${apiPath}`;
-  return JSON.parse(sh('gh', ['api', p], { trace }));
+let cachedGithubToken = null;
+function githubToken(trace = 'gh auth token bootstrap') {
+  if (cachedGithubToken) return cachedGithubToken;
+  const token = sh('gh', ['auth', 'token'], { trace }).trim();
+  if (!token) throw new Error(`${trace} 失败(empty token)`);
+  cachedGithubToken = token;
+  return cachedGithubToken;
 }
+const ghJson = createGithubJson({
+  repo: REPO,
+  tokenProvider: () => githubToken(),
+});
 function hashFile(algo, file) {
   const h = createHash(algo);
   const fd = fs.openSync(file, 'r');
@@ -102,9 +111,21 @@ function resolveSignedUrl(artifactId, { phase, segment, attempt }) {
   const traceParts = ['gh auth token', `artifact=${artifactId}`, `phase=${phase}`];
   if (segment !== undefined) traceParts.push(`segment=${segment}`);
   if (attempt !== undefined) traceParts.push(`attempt=${attempt}`);
-  const token = sh('gh', ['auth', 'token'], { trace: traceParts.join(' ') }).trim();
-  const head = sh('curl', ['-sS', '-I', '-H', `Authorization: Bearer ${token}`,
-    `https://api.github.com/repos/${REPO}/actions/artifacts/${artifactId}/zip`]);
+  const token = githubToken(traceParts.join(' '));
+  let head;
+  for (let headAttempt = 1; headAttempt <= 3; headAttempt += 1) {
+    try {
+      head = sh('curl', [
+        '-sS', '-I', '-H', `Authorization: Bearer ${token}`,
+        `https://api.github.com/repos/${REPO}/actions/artifacts/${artifactId}/zip`,
+      ], {
+        trace: `curl HEAD ${traceParts.slice(1).join(' ')} headAttempt=${headAttempt}`,
+      });
+      break;
+    } catch (error) {
+      if (headAttempt === 3) throw error;
+    }
+  }
   const loc = head.split('\n').find((l) => l.toLowerCase().startsWith('location:'));
   if (!loc) die(`工件 ${artifactId} 未返回重定向(gh token 失效?)`);
   return loc.slice(loc.indexOf(':') + 1).trim();
@@ -246,12 +267,12 @@ function globOne(dir, re) {
 // ── 主流程:一次发布 ─────────────────────────────────────────────
 async function publishOne(runId, watchNotes, force) {
   log(`═══ 发布 run ${runId} ${DRY_RUN ? '(dry-run,不上传)' : ''} ═══`);
-  const run = ghJson(`actions/runs/${runId}`, `gh api actions/runs/${runId}`);
+  const run = await ghJson(`actions/runs/${runId}`, `github api actions/runs/${runId}`);
   // 常规只放 green build;--force 例外(handoff 腿时代构建全绿但 run conclusion
   // 含已死的 handoff=failure,抢救历史 run 用,须人工确认工件齐全;watch 模式
   // 传 force 但已由 runHasDesktopBuildJobs 在 job 级把过构建腿)
   if (run.conclusion !== 'success' && !force) die(`run ${runId} conclusion=${run.conclusion},只发布 green build(抢救加 --force)`);
-  const arts = ghJson(`actions/runs/${runId}/artifacts?per_page=30`, `gh api actions/runs/${runId}/artifacts`).artifacts;
+  const arts = (await ghJson(`actions/runs/${runId}/artifacts?per_page=30`, `github api actions/runs/${runId}/artifacts`)).artifacts;
   const pick = (name) => {
     const a = arts.find((x) => x.name === name);
     if (!a) die(`工件缺失:${name}(本次产物 ${arts.map((x) => x.name).join(', ')})`);
@@ -398,8 +419,8 @@ function liveVersion() {
 // desktop-build 无独立 run(workflow_call 归入 router run,工件也挂在 router run 下),
 // 只能靠 job 名识别;旧 handoff 时代的成功构建 run conclusion=failure(含已死 handoff),
 // 故只看构建腿 job 成败 + 工件齐全 + 版本未在线,三重护栏,不依赖 run conclusion。
-function runHasDesktopBuildJobs(runId) {
-  const jobs = ghJson(`actions/runs/${runId}/jobs?per_page=50`, `gh api actions/runs/${runId}/jobs`).jobs;
+async function runHasDesktopBuildJobs(runId) {
+  const jobs = (await ghJson(`actions/runs/${runId}/jobs?per_page=50`, `github api actions/runs/${runId}/jobs`)).jobs;
   // run 刚创建时 jobs 可能尚未注册(列表为空)——返回 pending,本轮不标任何状态,
   // 下轮再看;2026-11-18 v0.3.17 被误标 skipped 永久跳过 2.5 小时定案
   if (jobs.length === 0) return { pending: true };
@@ -440,9 +461,9 @@ async function watch() {
         if (!h.retryAfterMs) return false;         // 已处理/跳过/已发布,不再碰
         return Date.now() - new Date(h.failedAt).getTime() >= h.retryAfterMs; // 冷却到点
       };
-      const runs = ghJson('actions/runs?per_page=10', 'gh api actions/runs').workflow_runs.filter((r) => due(r));
+      const runs = (await ghJson('actions/runs?per_page=10', 'github api actions/runs')).workflow_runs.filter((r) => due(r));
       for (const r of runs) {
-        const legs = runHasDesktopBuildJobs(r.id);
+        const legs = await runHasDesktopBuildJobs(r.id);
         // 顺序铁律:null=非 desktop-build run(desktop-ci/windows-test 等)必须先分流;
         // 先读 legs.pending 会 TypeError,循环首遇非构建 run 即整轮中断——2026-11-27
         // desktop-ci 每 15min 派发后 watcher 全程空转(Cannot read properties of null)。
