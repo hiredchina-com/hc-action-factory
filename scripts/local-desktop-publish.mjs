@@ -31,6 +31,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { sh } from './local-desktop-publish-command.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const FACTORY_ROOT = path.resolve(SCRIPT_DIR, '..');
@@ -69,20 +70,15 @@ function loadKeys() {
 
 function log(msg) { console.log(`[hmd-local-publish] ${msg}`); }
 function die(msg) { console.error(`✗ [hmd-local-publish] ${msg}`); process.exit(1); }
-// 子进程调用统一超时(2026-11-18 定案:gh api TLS 握手无限挂起拖死 watch 循环 2 小时,
-// execFileSync 默认 timeout=0 永不杀;超时杀子进程抛错,由调用方 catch 进下一轮)
 const CHILD_TIMEOUT_MS = 60 * 1000;
-function sh(cmd, args, opts = {}) {
-  return execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: CHILD_TIMEOUT_MS, ...opts });
-}
 // 二进制输出禁 utf8 解码(编码字符串会毁字节,range 读回校验必须走这个)
 // maxBuffer 必须 > 4MB range 载荷(execFileSync 默认 1MB,2026-11-15 实战 ENOBUFS)
 function shRaw(cmd, args, opts = {}) {
   return execFileSync(cmd, args, { maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], timeout: CHILD_TIMEOUT_MS, ...opts });
 }
-function ghJson(apiPath) {
+function ghJson(apiPath, trace) {
   const p = apiPath.startsWith('/') ? apiPath : `/repos/${REPO}/${apiPath}`;
-  return JSON.parse(sh('gh', ['api', p]));
+  return JSON.parse(sh('gh', ['api', p], { trace }));
 }
 function hashFile(algo, file) {
   const h = createHash(algo);
@@ -102,8 +98,12 @@ function sha512B64(file) { return hashFile('sha512', file).digest('base64'); }
 
 // ── 工件下载(坑:签名 URL 每解析一次=一个新 zip 代际,但跨代际字节实测确定;
 //    仍遵守「单次下载只解析一次」纪律。curl 直拉可见可控,gh run download 假死)──
-function resolveSignedUrl(artifactId) {
-  const head = sh('curl', ['-sS', '-I', '-H', `Authorization: Bearer ${sh('gh', ['auth', 'token']).trim()}`,
+function resolveSignedUrl(artifactId, { phase, segment, attempt }) {
+  const traceParts = ['gh auth token', `artifact=${artifactId}`, `phase=${phase}`];
+  if (segment !== undefined) traceParts.push(`segment=${segment}`);
+  if (attempt !== undefined) traceParts.push(`attempt=${attempt}`);
+  const token = sh('gh', ['auth', 'token'], { trace: traceParts.join(' ') }).trim();
+  const head = sh('curl', ['-sS', '-I', '-H', `Authorization: Bearer ${token}`,
     `https://api.github.com/repos/${REPO}/actions/artifacts/${artifactId}/zip`]);
   const loc = head.split('\n').find((l) => l.toLowerCase().startsWith('location:'));
   if (!loc) die(`工件 ${artifactId} 未返回重定向(gh token 失效?)`);
@@ -148,7 +148,7 @@ async function downloadSegmented(art, signedUrl, destZip, segmentsDir) {
       if (have > want) { fs.rmSync(part); continue; }
       if (have === want) return; // 该段已齐
       if (Date.now() - urlAt > 480_000 || attempt > 0) {
-        url = resolveSignedUrl(art.id); // SAS 老化/段失败 → 重解析(代际字节确定,可续)
+        url = resolveSignedUrl(art.id, { phase: 'retry', segment: i, attempt }); // SAS 老化/段失败 → 重解析(代际字节确定,可续)
         urlAt = Date.now();
       }
       const s = start + have;
@@ -192,7 +192,7 @@ function downloadArtifact(art, destZip) {
   fs.mkdirSync(segmentsDir, { recursive: true });
   const t0 = Date.now();
   log(`  开始下载 ${art.name} (${(art.size_in_bytes / 1048576).toFixed(0)}MB,${SEGMENTS} 段并行)→ ${path.basename(destZip)}`);
-  const signedUrl = resolveSignedUrl(art.id);
+  const signedUrl = resolveSignedUrl(art.id, { phase: 'initial' });
   return downloadSegmented(art, signedUrl, destZip, segmentsDir).then(() => {
     const mb = fs.statSync(destZip).size / 1048576;
     log(`  ✓ ${art.name} ${mb.toFixed(0)}MB in ${((Date.now() - t0) / 1000).toFixed(0)}s (${(mb / ((Date.now() - t0) / 1000)).toFixed(1)}MB/s)`);
@@ -246,12 +246,12 @@ function globOne(dir, re) {
 // ── 主流程:一次发布 ─────────────────────────────────────────────
 async function publishOne(runId, watchNotes, force) {
   log(`═══ 发布 run ${runId} ${DRY_RUN ? '(dry-run,不上传)' : ''} ═══`);
-  const run = ghJson(`actions/runs/${runId}`);
+  const run = ghJson(`actions/runs/${runId}`, `gh api actions/runs/${runId}`);
   // 常规只放 green build;--force 例外(handoff 腿时代构建全绿但 run conclusion
   // 含已死的 handoff=failure,抢救历史 run 用,须人工确认工件齐全;watch 模式
   // 传 force 但已由 runHasDesktopBuildJobs 在 job 级把过构建腿)
   if (run.conclusion !== 'success' && !force) die(`run ${runId} conclusion=${run.conclusion},只发布 green build(抢救加 --force)`);
-  const arts = ghJson(`actions/runs/${runId}/artifacts?per_page=30`).artifacts;
+  const arts = ghJson(`actions/runs/${runId}/artifacts?per_page=30`, `gh api actions/runs/${runId}/artifacts`).artifacts;
   const pick = (name) => {
     const a = arts.find((x) => x.name === name);
     if (!a) die(`工件缺失:${name}(本次产物 ${arts.map((x) => x.name).join(', ')})`);
@@ -399,7 +399,7 @@ function liveVersion() {
 // 只能靠 job 名识别;旧 handoff 时代的成功构建 run conclusion=failure(含已死 handoff),
 // 故只看构建腿 job 成败 + 工件齐全 + 版本未在线,三重护栏,不依赖 run conclusion。
 function runHasDesktopBuildJobs(runId) {
-  const jobs = ghJson(`actions/runs/${runId}/jobs?per_page=50`).jobs;
+  const jobs = ghJson(`actions/runs/${runId}/jobs?per_page=50`, `gh api actions/runs/${runId}/jobs`).jobs;
   // run 刚创建时 jobs 可能尚未注册(列表为空)——返回 pending,本轮不标任何状态,
   // 下轮再看;2026-11-18 v0.3.17 被误标 skipped 永久跳过 2.5 小时定案
   if (jobs.length === 0) return { pending: true };
@@ -440,7 +440,7 @@ async function watch() {
         if (!h.retryAfterMs) return false;         // 已处理/跳过/已发布,不再碰
         return Date.now() - new Date(h.failedAt).getTime() >= h.retryAfterMs; // 冷却到点
       };
-      const runs = ghJson('actions/runs?per_page=10').workflow_runs.filter((r) => due(r));
+      const runs = ghJson('actions/runs?per_page=10', 'gh api actions/runs').workflow_runs.filter((r) => due(r));
       for (const r of runs) {
         const legs = runHasDesktopBuildJobs(r.id);
         // 顺序铁律:null=非 desktop-build run(desktop-ci/windows-test 等)必须先分流;
