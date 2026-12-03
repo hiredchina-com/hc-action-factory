@@ -366,8 +366,8 @@ async function publishOne(runId, watchNotes, force) {
     '--base-url', CDN_BASE,
     '--notes', watchNotes || NOTES || `v${v}`,
   ];
-  // 上传给 30 分钟超时(整包 ~1.6GB,慢速链路实测 ~20min;超时杀子进程,防无限挂起)
-  const up = spawnSync(process.execPath, args, { stdio: 'inherit', env: process.env, timeout: 30 * 60 * 1000 });
+  // 上传给 60 分钟超时(2026-12-03 实测三个主包已用 25 分钟,后续 auto-update ZIP 仍需传输)
+  const up = spawnSync(process.execPath, args, { stdio: 'inherit', env: process.env, timeout: 60 * 60 * 1000 });
   if (up.error) die(`七牛上传进程异常:${up.error.message}`);
   if (up.status === 1) die('七牛上传硬失败(见上方日志)');
   if (up.status === 2) log('⚠ 上传完成但有降级(IAM 无 list/fusion 权限,旧版清理/CDN 刷新跳过——已知,不阻断)');
