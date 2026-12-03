@@ -298,7 +298,10 @@ async function publishOne(runId, watchNotes, force) {
   for (const [zip, dir] of [[path.join(wd, 'mac-arm64.zip'), dirArm], [path.join(wd, 'mac-x64.zip'), dirX64],
     [path.join(wd, 'win-exe.zip'), dirWin], [path.join(wd, 'appcast-arm64.zip'), dirCastA],
     [path.join(wd, 'appcast-x64.zip'), dirCastX]]) {
-    sh('unzip', ['-o', '-q', zip, '-d', dir]);
+    sh('unzip', ['-o', '-q', zip, '-d', dir], {
+      timeout: 10 * 60 * 1000,
+      trace: `unzip ${path.basename(zip)}`,
+    });
   }
 
   const v = (() => {
