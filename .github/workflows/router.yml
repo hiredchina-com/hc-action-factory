@@ -43,6 +43,11 @@ jobs:
       force: ${{ steps.v.outputs.force }}
       params_json: ${{ steps.v.outputs.params_json }}
     steps:
+      - name: Checkout factory release contract
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - name: Validate & normalize
         id: v
         env:
@@ -63,7 +68,13 @@ jobs:
           # params 缺省归一化为 {};必须是 object
           PT=$(jq -r '.params // {} | type' <<< "$PAYLOAD")
           [[ "$PT" == "object" ]] || { echo "✗ params 必须是 object"; exit 1; }
-          PARAMS=$(jq -c '.params // {}' <<< "$PAYLOAD")
+          if [ "$REPO" = "hiredchina-com/hunter-mate" ] && [ "$EVENT_TYPE" = "pnpm-release" ]; then
+            # hunter-mate release contract is owned by the factory, not the caller.
+            # Any caller-supplied install/build/gate/publish fields are deliberately ignored.
+            PARAMS=$(node scripts/hunter-mate-release-contract.mjs | jq -c .)
+          else
+            PARAMS=$(jq -c '.params // {}' <<< "$PAYLOAD")
+          fi
 
           # tr 把多行 commit_msg 拍平为单行,但会给单值字段留尾部空格
           # (repository 带空格会拼进 status API URL 导致 curl malformed),必须 rtrim

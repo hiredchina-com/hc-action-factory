@@ -296,6 +296,10 @@ export function runRelease(p, { dryRun = false, force = false } = {}) {
     return "locked";
   }
   try {
+    if (p.name === "hunter-mate") {
+      log(`${p.name}: ✗ local release 已退役 — hunter-mate 只能走 hc-action-factory 的 Build+QA/Publish broker`);
+      return "blocked";
+    }
     const dir = ensureBuildClone(p);
     const det = detectRelease(p, dir);
     if (!det.changed && !force) {

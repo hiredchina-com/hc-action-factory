@@ -13,7 +13,10 @@ name: pipeline/pnpm-release
 #   "verify": "<bash,可选>",                        # 发布门禁(资产完整性校验等)
 #   "publish_mode": "recursive",                   # recursive=pnpm -r publish | packages=按目录逐个
 #   "packages": ["packages/kit","packages/cli"],   # packages 模式必填,按依赖拓扑序排列
-#   "publish_gates": [{"before_dir":"packages/cli","script":"<bash>"}],  # 可选:发布某包前执行(cwd=该包目录)
+#   "publish_gates": [{"before_dir":"packages/cli","script":"<bash>","artifact_script":"<bash>"}],
+#     script=旧自定义门禁(cwd=包目录);artifact_script=repo 根执行,注入 RELEASE_ARTIFACT/
+#     RELEASE_ARTIFACT_EVIDENCE/RELEASE_SOURCE_SHA/RELEASE_REPOSITORY,验收后原样发布该 tarball。
+#     hunter-mate 强制 packages 模式且 CLI 必须有 artifact_script;recursive/缺证据 fail-closed。
 #   "npm_access": "public",
 #   "release_name": "hunter-mate",                 # GitHub Release 标题前缀
 #   "post_dispatches": [                           # publish 成功后触发的下游事件(发回工厂 router)
@@ -118,7 +121,7 @@ jobs:
   publish:
     name: Build & Publish to npm
     needs: detect
-    if: needs.detect.outputs.changed == '1' || inputs.force == 'true'
+    if: (needs.detect.outputs.changed == '1' || inputs.force == 'true') && inputs.repository != 'hiredchina-com/hunter-mate'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout factory repo (local action dependency)
@@ -180,9 +183,14 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           PARAMS: ${{ inputs.params_json }}
+          TARGET_REPOSITORY: ${{ inputs.repository }}
         run: |
           set -euo pipefail
           ACCESS=$(jq -r '.npm_access // "public"' <<< "$PARAMS")
+          if [ "$TARGET_REPOSITORY" = "hiredchina-com/hunter-mate" ]; then
+            echo "✗ hunter-mate requires per-package exact-tarball artifact QA; recursive publish is forbidden" >&2
+            exit 1
+          fi
           # --no-git-checks: checkout 是 detached HEAD;provenance 不可用(私有仓 npm 422)
           pnpm -r publish --access "$ACCESS" --no-git-checks
 
@@ -191,6 +199,8 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           PARAMS: ${{ inputs.params_json }}
+          RELEASE_SOURCE_SHA: ${{ inputs.sha }}
+          RELEASE_REPOSITORY: ${{ inputs.repository }}
         run: |
           set -euo pipefail
           ACCESS=$(jq -r '.npm_access // "public"' <<< "$PARAMS")
@@ -202,20 +212,50 @@ jobs:
               echo "${NAME}@${VER} 已发布,跳过"
               continue
             fi
-            # publish gate:发布该包前执行的自定义 bash(如 fresh-install 冒烟)
+            # Legacy custom gate remains supported (cwd=package directory).
             GATE=$(jq -r --arg d "$dir" '.publish_gates // [] | map(select(.before_dir == $d)) | .[0].script // empty' <<< "$PARAMS")
             if [ -n "$GATE" ]; then
-              echo "== publish gate for $dir =="
+              echo "== legacy publish gate for $dir =="
               (cd "$dir" && bash -euo pipefail -c "$GATE")
             fi
+            ARTIFACT_GATE=$(jq -r --arg d "$dir" '.publish_gates // [] | map(select(.before_dir == $d)) | .[0].artifact_script // empty' <<< "$PARAMS")
+            if [ "$NAME" = "hunter-mate" ] && [ "$ARTIFACT_GATE" != "node scripts/release-artifact/gate.mjs --ci" ]; then
+              echo "✗ hunter-mate requires the immutable artifact QA command: node scripts/release-artifact/gate.mjs --ci" >&2
+              exit 1
+            fi
+            TARBALL=""
+            if [ -n "$ARTIFACT_GATE" ]; then
+              ARTIFACT_DIR=$(mktemp -d)
+              PACK_JSON="$ARTIFACT_DIR/pack.json"
+              npm pack "./$dir" --pack-destination "$ARTIFACT_DIR" --json > "$PACK_JSON"
+              TARBALL_NAME=$(node -e 'const fs=require("node:fs"); const p=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); if(!Array.isArray(p)||p.length!==1||!p[0].filename) process.exit(1); process.stdout.write(p[0].filename)' "$PACK_JSON")
+              TARBALL="$ARTIFACT_DIR/$TARBALL_NAME"
+              test -s "$TARBALL"
+              export RELEASE_ARTIFACT="$TARBALL"
+              export RELEASE_ARTIFACT_EVIDENCE="$ARTIFACT_DIR/evidence.json"
+              export RELEASE_PACKAGE_DIR="$dir"
+              echo "== exact-tarball behavior gate for $dir =="
+              bash -euo pipefail -c "$ARTIFACT_GATE"
+              node "$RUNNER_TEMP/factory-actions/verify-release-artifact-evidence.mjs"
+            fi
             echo "== publishing ${NAME}@${VER} =="
-            (cd "$dir" && pnpm publish --access "$ACCESS" --no-git-checks)
+            if [ -n "$TARBALL" ]; then
+              npm publish "$TARBALL" --access "$ACCESS" --no-git-checks
+            else
+              (cd "$dir" && pnpm publish --access "$ACCESS" --no-git-checks)
+            fi
             ANY=1
-            # 等 npm registry 索引,供下游 dispatch 的消费者立即安装
+            # Registry readback is a hard release gate: a publish exit code alone is not an effect.
+            READBACK_VERSION=""
             for attempt in $(seq 1 12); do
-              npm view "${NAME}@${VER}" version >/dev/null 2>&1 && break
+              READBACK_VERSION=$(npm view "${NAME}@${VER}" version 2>/dev/null || true)
+              [ "$READBACK_VERSION" = "$VER" ] && break
               sleep 5
             done
+            if [ "$READBACK_VERSION" != "$VER" ]; then
+              echo "✗ npm registry readback did not confirm ${NAME}@${VER}" >&2
+              exit 1
+            fi
           done
           echo "published=$ANY" >> "$GITHUB_OUTPUT"
 
@@ -246,9 +286,212 @@ jobs:
               -d "$BODY" || echo "(dispatch $EVENT_TYPE 失败,需手动补发)" >&2
           done
 
+  hunter-mate-build-qa:
+    name: hunter-mate Build + QA (no publish credentials)
+    needs: detect
+    if: inputs.repository == 'hiredchina-com/hunter-mate' && (needs.detect.outputs.changed == '1' || inputs.force == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+      artifact_name: ${{ steps.upload.outputs.artifact-name }}
+    steps:
+      - name: Checkout factory contract
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Stash factory-owned broker scripts
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/broker-contract"
+          cp scripts/hunter-mate-release-contract.mjs "$RUNNER_TEMP/broker-contract/"
+          cp scripts/verify-release-artifact-evidence.mjs "$RUNNER_TEMP/broker-contract/"
+
+      - uses: ./.github/actions/checkout-private
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ inputs.sha }}
+          token: ${{ secrets.FACTORY_PAT }}
+          fetch-depth: "1"
+
+      - name: Setup pnpm (server-owned)
+        uses: pnpm/action-setup@v4
+        with:
+          version: "9"
+
+      - name: Setup Node (server-owned)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Install, verify and build (server-owned)
+        run: |
+          set -euo pipefail
+          CONTRACT="$RUNNER_TEMP/broker-contract/hunter-mate-release-contract.json"
+          node "$RUNNER_TEMP/broker-contract/hunter-mate-release-contract.mjs" > "$CONTRACT"
+          test "$(jq -r '.publish_mode' "$CONTRACT")" = "packages"
+          pnpm install --frozen-lockfile
+          while IFS= read -r script; do
+            echo "== pnpm run $script =="
+            pnpm run "$script"
+          done < <(jq -r '.scripts[]' "$CONTRACT")
+          VERIFY=$(jq -r '.verify' "$CONTRACT")
+          bash -euo pipefail -c "$VERIFY"
+
+      - name: Pack exact artifacts and run behavior gate
+        run: |
+          set -euo pipefail
+          CONTRACT="$RUNNER_TEMP/broker-contract/hunter-mate-release-contract.json"
+          ARTIFACT_DIR="$RUNNER_TEMP/hunter-mate-release"
+          rm -rf "$ARTIFACT_DIR"
+          mkdir -p "$ARTIFACT_DIR"
+          PACKAGES_JSON="$ARTIFACT_DIR/packages.jsonl"
+          : > "$PACKAGES_JSON"
+
+          while IFS= read -r dir; do
+            PACK_JSON=$(mktemp)
+            npm pack "./$dir" --pack-destination "$ARTIFACT_DIR" --json > "$PACK_JSON"
+            FILENAME=$(node -e 'const fs=require("node:fs"); const p=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); if(!Array.isArray(p)||p.length!==1||!p[0].filename) process.exit(1); process.stdout.write(p[0].filename)' "$PACK_JSON")
+            TARBALL="$ARTIFACT_DIR/$FILENAME"
+            test -s "$TARBALL"
+            NAME=$(node -p "require('./${dir}/package.json').name")
+            VERSION=$(node -p "require('./${dir}/package.json').version")
+            SHA256=$(sha256sum "$TARBALL" | awk '{print $1}')
+            BYTES=$(wc -c < "$TARBALL" | tr -d ' ')
+            jq -nc --arg dir "$dir" --arg name "$NAME" --arg version "$VERSION" \
+              --arg filename "$FILENAME" --arg sha256 "$SHA256" --argjson bytes "$BYTES" \
+              '{dir:$dir,name:$name,version:$version,filename:$filename,sha256:$sha256,bytes:$bytes}' \
+              >> "$PACKAGES_JSON"
+            rm -f "$PACK_JSON"
+          done < <(jq -r '.packages[]' "$CONTRACT")
+
+          CLI_DIR=$(jq -r '.publish_gates[0].before_dir' "$CONTRACT")
+          CLI_FILENAME=$(jq -r --arg d "$CLI_DIR" 'select(.dir == $d) | .filename' "$PACKAGES_JSON")
+          GATE=$(jq -r '.publish_gates[0].artifact_script' "$CONTRACT")
+          test "$GATE" = "node scripts/release-artifact/gate.mjs --ci"
+          export RELEASE_ARTIFACT="$ARTIFACT_DIR/$CLI_FILENAME"
+          export RELEASE_ARTIFACT_EVIDENCE="$ARTIFACT_DIR/evidence.json"
+          export RELEASE_PACKAGE_DIR="$CLI_DIR"
+          echo "== exact-tarball behavior gate for $CLI_DIR =="
+          bash -euo pipefail -c "$GATE"
+          RELEASE_ARTIFACT="$RELEASE_ARTIFACT" \
+            RELEASE_ARTIFACT_EVIDENCE="$RELEASE_ARTIFACT_EVIDENCE" \
+            RELEASE_PACKAGE_DIR="$RELEASE_PACKAGE_DIR" \
+            RELEASE_SOURCE_SHA="${{ inputs.sha }}" \
+            RELEASE_REPOSITORY="${{ inputs.repository }}" \
+            node "$RUNNER_TEMP/broker-contract/verify-release-artifact-evidence.mjs"
+
+          CONTRACT_SHA256=$(sha256sum "$RUNNER_TEMP/broker-contract/hunter-mate-release-contract.mjs" | awk '{print $1}')
+          EVIDENCE_SHA256=$(sha256sum "$ARTIFACT_DIR/evidence.json" | awk '{print $1}')
+          jq -s --arg repository "${{ inputs.repository }}" \
+            --arg sourceSha "${{ inputs.sha }}" \
+            --arg runId "${{ github.run_id }}" \
+            --arg runAttempt "${{ github.run_attempt }}" \
+            --arg contractSha256 "$CONTRACT_SHA256" \
+            --arg evidenceSha256 "$EVIDENCE_SHA256" \
+            '{schema:"harness.release-broker/v1",repository:$repository,sourceSha:$sourceSha,
+              runId:$runId,runAttempt:$runAttempt,contractSha256:$contractSha256,
+              qaEvidence:{filename:"evidence.json",sha256:$evidenceSha256},packages:.}' \
+            "$PACKAGES_JSON" > "$ARTIFACT_DIR/metadata.json"
+          test -s "$ARTIFACT_DIR/metadata.json"
+
+      - name: Upload immutable QA artifact
+        id: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: hunter-mate-release-${{ inputs.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/hunter-mate-release
+          if-no-files-found: error
+          retention-days: 2
+
+  hunter-mate-publish:
+    name: hunter-mate Publish (exact artifact only)
+    needs: [detect, hunter-mate-build-qa]
+    if: inputs.repository == 'hiredchina-com/hunter-mate' && needs.hunter-mate-build-qa.result == 'success'
+    runs-on: ubuntu-latest
+    environment: hunter-mate-release
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Checkout factory verifier only
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download immutable QA artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.hunter-mate-build-qa.outputs.artifact_name }}
+          path: ${{ runner.temp }}/hunter-mate-download
+
+      - name: Verify artifact identity before any credential is exposed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.hunter-mate-build-qa.outputs.artifact_id }}
+          EXPECTED_DIGEST: ${{ needs.hunter-mate-build-qa.outputs.artifact_digest }}
+          FACTORY_REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          test -n "$ARTIFACT_ID"
+          test -n "$EXPECTED_DIGEST"
+          gh api "repos/$FACTORY_REPOSITORY/actions/artifacts/$ARTIFACT_ID" > artifact.json
+          ACTUAL_DIGEST=$(jq -r '.digest' artifact.json | sed 's/^sha256://')
+          EXPECTED_SHA=$(printf '%s' "$EXPECTED_DIGEST" | sed 's/^sha256://')
+          test "$ACTUAL_DIGEST" = "$EXPECTED_SHA"
+          test "$(jq -r '.expired' artifact.json)" = "false"
+          test "$(jq -r '.workflow_run.id' artifact.json)" = "$RUN_ID"
+          node scripts/verify-release-artifact-evidence.mjs --broker-publish \
+            --artifact-dir "$RUNNER_TEMP/hunter-mate-download" \
+            --repository "${{ inputs.repository }}" \
+            --source-sha "${{ inputs.sha }}" \
+            --run-id "${{ github.run_id }}" \
+            --run-attempt "${{ github.run_attempt }}"
+
+      - name: Publish exact tarballs and read back registry
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          ARTIFACT_DIR="$RUNNER_TEMP/hunter-mate-download"
+          CONTRACT="$ARTIFACT_DIR/metadata.json"
+          test "$(jq -r '.schema' "$CONTRACT")" = "harness.release-broker/v1"
+          while IFS= read -r entry; do
+            NAME=$(jq -r '.name' <<< "$entry")
+            VERSION=$(jq -r '.version' <<< "$entry")
+            TARBALL="$ARTIFACT_DIR/$(jq -r '.filename' <<< "$entry")"
+            test -s "$TARBALL"
+            if npm view "${NAME}@${VERSION}" version >/dev/null 2>&1; then
+              echo "${NAME}@${VERSION} 已发布,跳过"
+              continue
+            fi
+            echo "== publishing exact artifact ${NAME}@${VERSION} =="
+            npm publish "$TARBALL" --access public --no-git-checks
+            READBACK_VERSION=""
+            for attempt in $(seq 1 12); do
+              READBACK_VERSION=$(npm view "${NAME}@${VERSION}" version 2>/dev/null || true)
+              [ "$READBACK_VERSION" = "$VERSION" ] && break
+              sleep 5
+            done
+            test "$READBACK_VERSION" = "$VERSION" || { echo "✗ npm registry readback did not confirm ${NAME}@${VERSION}" >&2; exit 1; }
+          done < <(jq -c '.packages[]' "$CONTRACT")
+
   release:
     name: Create GitHub Release (target repo)
-    needs: [detect, publish]
+    needs: [detect, publish, hunter-mate-publish]
+    if: |
+      always() &&
+      (needs.detect.outputs.changed == '1' || inputs.force == 'true') &&
+      ((inputs.repository != 'hiredchina-com/hunter-mate' && needs.publish.result == 'success') ||
+       (inputs.repository == 'hiredchina-com/hunter-mate' && needs.hunter-mate-publish.result == 'success'))
     runs-on: ubuntu-latest
     steps:
       - name: Checkout factory repo (local action dependency)
@@ -320,8 +563,12 @@ jobs:
     # CLI 自更新回退通道(FID-102):npm 发布后把 tgz + latest.json 镜像到七牛,
     # 只保留最近 keep 个版本。镜像失败不阻断 release(continue-on-error),
     # 也不并入 finalize 状态——它是增强通道,不是发布正确性的一部分。
-    needs: [detect, publish]
-    if: ${{ needs.publish.result == 'success' && fromJSON(inputs.params_json).cdn_mirror != null }}
+    needs: [detect, publish, hunter-mate-publish]
+    if: |
+      always() &&
+      ((inputs.repository != 'hiredchina-com/hunter-mate' && needs.publish.result == 'success') ||
+       (inputs.repository == 'hiredchina-com/hunter-mate' && needs.hunter-mate-publish.result == 'success')) &&
+      fromJSON(inputs.params_json).cdn_mirror != null
     continue-on-error: true
     runs-on: ubuntu-latest
     steps:
@@ -423,7 +670,7 @@ jobs:
 
   finalize:
     name: finalize (status + notify)
-    needs: [detect, publish, release]
+    needs: [detect, publish, hunter-mate-build-qa, hunter-mate-publish, release]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -432,19 +679,32 @@ jobs:
       - name: Resolve final state
         id: state
         env:
+          TARGET: ${{ inputs.repository }}
           DETECT: ${{ needs.detect.result }}
           PUBLISH: ${{ needs.publish.result }}
+          HM_BUILD: ${{ needs.hunter-mate-build-qa.result }}
+          HM_PUBLISH: ${{ needs.hunter-mate-publish.result }}
           RELEASE: ${{ needs.release.result }}
         run: |
-          if [[ "$DETECT" == "failure" || "$PUBLISH" == "failure" || "$RELEASE" == "failure" ]]; then
+          set -euo pipefail
+          if [ "$TARGET" = "hiredchina-com/hunter-mate" ]; then
+            EFFECTIVE_BUILD="$HM_BUILD"
+            EFFECTIVE_PUBLISH="$HM_PUBLISH"
+          else
+            EFFECTIVE_BUILD="skipped"
+            EFFECTIVE_PUBLISH="$PUBLISH"
+          fi
+          if [[ "$DETECT" == "failure" || "$EFFECTIVE_BUILD" == "failure" || "$EFFECTIVE_PUBLISH" == "failure" || "$RELEASE" == "failure" ]]; then
             echo "state=failure" >> "$GITHUB_OUTPUT"; echo "emoji=[FAIL]" >> "$GITHUB_OUTPUT"
-          elif [[ "$DETECT" == "success" && ( "$PUBLISH" == "success" || "$PUBLISH" == "skipped" ) && ( "$RELEASE" == "success" || "$RELEASE" == "skipped" ) ]]; then
+          elif [[ "$DETECT" == "success" && ( "$EFFECTIVE_PUBLISH" == "success" || "$EFFECTIVE_PUBLISH" == "skipped" ) && ( "$RELEASE" == "success" || "$RELEASE" == "skipped" ) ]]; then
             echo "state=success" >> "$GITHUB_OUTPUT"; echo "emoji=[OK]" >> "$GITHUB_OUTPUT"
-          elif [[ "$DETECT" == "cancelled" || "$PUBLISH" == "cancelled" || "$RELEASE" == "cancelled" ]]; then
+          elif [[ "$DETECT" == "cancelled" || "$EFFECTIVE_BUILD" == "cancelled" || "$EFFECTIVE_PUBLISH" == "cancelled" || "$RELEASE" == "cancelled" ]]; then
             echo "state=error" >> "$GITHUB_OUTPUT"; echo "emoji=[CANCEL]" >> "$GITHUB_OUTPUT"
           else
             echo "state=error" >> "$GITHUB_OUTPUT"; echo "emoji=[LOG]" >> "$GITHUB_OUTPUT"
           fi
+          echo "effective_build=$EFFECTIVE_BUILD" >> "$GITHUB_OUTPUT"
+          echo "effective_publish=$EFFECTIVE_PUBLISH" >> "$GITHUB_OUTPUT"
 
       - uses: ./.github/actions/report-status
         with:
@@ -453,7 +713,7 @@ jobs:
           sha: ${{ inputs.sha }}
           state: ${{ steps.state.outputs.state }}
           context: ${{ fromJSON(inputs.params_json).status_context || 'factory/pnpm-release' }}
-          description: "release v${{ needs.detect.outputs.version }}: detect=${{ needs.detect.result }} publish=${{ needs.publish.result }} release=${{ needs.release.result }}"
+          description: "release v${{ needs.detect.outputs.version }}: detect=${{ needs.detect.result }} build=${{ steps.state.outputs.effective_build }} publish=${{ steps.state.outputs.effective_publish }} release=${{ needs.release.result }}"
 
       - name: "Notify start (parity: 原实现在结束时补发 START)"
         if: ${{ steps.state.outputs.state != 'error' && fromJSON(inputs.params_json).notify.start != false }}
@@ -483,7 +743,8 @@ jobs:
             > **Author**: @${{ inputs.commit_author }}
 
             - detect: ${{ needs.detect.result }}
-            - publish: ${{ needs.publish.result }}
+            - build: ${{ steps.state.outputs.effective_build }}
+            - publish: ${{ steps.state.outputs.effective_publish }}
             - release: ${{ needs.release.result }}
             - version: `${{ needs.detect.outputs.version }}`
             - 链接: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

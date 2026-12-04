@@ -29,6 +29,18 @@ node --test scripts/auto-merge-dev.test.mjs           # 测试(全本地,4 例)
   记 state(同 sha 跳过);失败开/追加 gh issue,成功回写 commit status;
 - **Release**:version_file 版本 > 最新 v* tag → 同 CI 序列 → 逐包 publish
   (拓扑序、skip 已存在)→ GitHub Release/tag → 七牛镜像 → npmmirror 同步;
+- **hunter-mate 例外(Structured Release Broker)**:本地 `--repo hunter-mate`
+  release 已退役并 fail-closed。hunter-mate 只能走 factory 的
+  `hunter-mate-build-qa` → `hunter-mate-publish`:
+  - 调用方只能发送 repository/sha/run 元数据,install/build/gate/package/
+    publish/access 合同由 `scripts/hunter-mate-release-contract.mjs` 固定;
+  - Build+QA 不引用 `NPM_TOKEN`,只上传同 run 的 immutable artifact
+    (tarball bytes/SHA-256 + source/run/contract/evidence 身份);
+  - Publish 不 checkout/执行目标仓脚本,校验 artifact digest/run/source 和
+    服务端合同 digest 后,只对同一 tarball 执行固定 `npm publish`,再读回
+    registry 精确版本;
+  - 真实 Environment/required reviewers 与 npm token 隔离仍是远端前提,
+    本地测试不代替远端配置读回;
 - secrets 走本机环境,放工厂 worktree `.env.local`(gitignored):
   `NPM_TOKEN`(必需)、`QINIU_ACCESS_KEY/SECRET`(七牛镜像)、
   `WECOM_WEBHOOK_URL`(企微通知);缺 NPM_TOKEN 时 release 打 BLOCKED

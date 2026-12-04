@@ -41,6 +41,10 @@ runs:
           mkdir -p "$RUNNER_TEMP/factory-actions"
           cp -r .github/actions "$RUNNER_TEMP/factory-actions/"
         fi
+        if [ -f scripts/verify-release-artifact-evidence.mjs ]; then
+          mkdir -p "$RUNNER_TEMP/factory-actions"
+          cp scripts/verify-release-artifact-evidence.mjs "$RUNNER_TEMP/factory-actions/"
+        fi
 
     - name: Guard ref + stash factory actions (windows)
       if: runner.os == 'Windows'
@@ -54,6 +58,10 @@ runs:
         if (Test-Path '.github/actions') {
           New-Item -ItemType Directory -Force -Path $stash | Out-Null
           Copy-Item -Recurse '.github/actions' $stash
+        }
+        if (Test-Path 'scripts/verify-release-artifact-evidence.mjs') {
+          New-Item -ItemType Directory -Force -Path $stash | Out-Null
+          Copy-Item -Force 'scripts/verify-release-artifact-evidence.mjs' $stash
         }
 
     - name: Checkout ${{ inputs.repository }} @ ${{ inputs.ref }}
