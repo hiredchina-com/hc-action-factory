@@ -69,7 +69,11 @@ function readTarballPackageJson(tarballPath) {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   if (Buffer.byteLength(raw, 'utf8') > maxBytes) throw new Error('tarball package.json exceeds size limit');
-  return JSON.parse(raw);
+  const packageJson = JSON.parse(raw);
+  if (packageJson.publishConfig?.registry || packageJson.publishConfig?.tag) {
+    throw new Error('tarball publishConfig.registry/tag is forbidden; the broker fixes the publish target');
+  }
+  return packageJson;
 }
 
 export function validateBrokerArtifact({

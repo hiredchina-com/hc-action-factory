@@ -71,6 +71,9 @@ runs:
         ref: ${{ inputs.ref }}
         token: ${{ inputs.token }}
         fetch-depth: ${{ inputs.fetch-depth }}
+        # 构建/测试 job 会在目标仓执行 install/build 脚本；不得把 checkout token
+        # 留在 .git/config 供目标代码或依赖读取。需要 git 写操作时显式使用 GH_TOKEN。
+        persist-credentials: false
 
     - name: Restore factory actions (posix)
       if: runner.os != 'Windows'

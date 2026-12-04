@@ -426,6 +426,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up Node and npm registry auth
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
       - name: Download immutable QA artifact
         uses: actions/download-artifact@v4
         with:
@@ -463,21 +469,34 @@ jobs:
           set -euo pipefail
           ARTIFACT_DIR="$RUNNER_TEMP/hunter-mate-download"
           CONTRACT="$ARTIFACT_DIR/metadata.json"
+          REGISTRY="https://registry.npmjs.org/"
           test "$(jq -r '.schema' "$CONTRACT")" = "harness.release-broker/v1"
           while IFS= read -r entry; do
             NAME=$(jq -r '.name' <<< "$entry")
             VERSION=$(jq -r '.version' <<< "$entry")
             TARBALL="$ARTIFACT_DIR/$(jq -r '.filename' <<< "$entry")"
             test -s "$TARBALL"
-            if npm view "${NAME}@${VERSION}" version >/dev/null 2>&1; then
-              echo "${NAME}@${VERSION} 已发布,跳过"
+            # 已存在版本也必须证明与本次 Build tarball 字节一致；只读 version 会把
+            # 早先手工/其他 run 发布的同版本包“洗白”成官方产物。
+            EXISTING_INTEGRITY=$(npm view "${NAME}@${VERSION}" dist.integrity --registry "$REGISTRY" 2>/dev/null || true)
+            if [ -n "$EXISTING_INTEGRITY" ]; then
+              LOCAL_INTEGRITY="sha512-$(openssl dgst -sha512 -binary "$TARBALL" | openssl base64 -A)"
+              if [ "$EXISTING_INTEGRITY" != "$LOCAL_INTEGRITY" ]; then
+                echo "✗ ${NAME}@${VERSION} 已存在但 registry integrity 与 Build tarball 不一致" >&2
+                exit 1
+              fi
+              echo "${NAME}@${VERSION} 已发布且 integrity 一致,跳过"
               continue
             fi
+            if npm view "${NAME}@${VERSION}" version --registry "$REGISTRY" >/dev/null 2>&1; then
+              echo "✗ ${NAME}@${VERSION} 已存在但无法读取 dist.integrity,拒绝 skip" >&2
+              exit 1
+            fi
             echo "== publishing exact artifact ${NAME}@${VERSION} =="
-            npm publish "$TARBALL" --access public --no-git-checks
+            npm publish "$TARBALL" --access public --registry "$REGISTRY" --tag latest
             READBACK_VERSION=""
             for attempt in $(seq 1 12); do
-              READBACK_VERSION=$(npm view "${NAME}@${VERSION}" version 2>/dev/null || true)
+              READBACK_VERSION=$(npm view "${NAME}@${VERSION}" version --registry "$REGISTRY" 2>/dev/null || true)
               [ "$READBACK_VERSION" = "$VERSION" ] && break
               sleep 5
             done

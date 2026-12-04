@@ -88,7 +88,11 @@ assert(buildJob.includes('node scripts/release-artifact/gate.mjs --ci'), 'Build+
 assert(!publishJob.includes('checkout-private'), 'Publish must not checkout target source');
 assert(!publishJob.includes('pnpm'), 'Publish must not run pnpm/target scripts');
 assert(publishJob.includes('environment: hunter-mate-release'), 'Publish is behind an Environment');
-assert(publishJob.includes('npm publish "$TARBALL" --access public --no-git-checks'), 'Publish uses fixed npm argv on the exact tarball');
+assert(publishJob.includes('registry-url: "https://registry.npmjs.org"'), 'Publish configures npm registry auth');
+assert(publishJob.includes('npm publish "$TARBALL" --access public --registry "$REGISTRY" --tag latest'), 'Publish uses fixed npm argv on the exact tarball');
+assert(!publishJob.includes('--no-git-checks'), 'Publish must use npm flags only');
+assert(publishJob.includes('dist.integrity'), 'Existing versions must be matched against the Build tarball digest');
+assert(publishJob.includes('registry integrity 与 Build tarball 不一致'), 'Digest mismatch must fail closed');
 assert(publishJob.includes('NPM_TOKEN'), 'Only Publish may receive the npm secret');
 assert(router.includes('scripts/hunter-mate-release-contract.mjs'), 'router injects the server-owned contract');
 assert(router.includes('deliberately ignored'), 'router documents caller contract rejection');
@@ -106,11 +110,11 @@ function sha256(file) {
   return createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 }
 
-function makeTarball(work, dir, name, version, requestedName = name) {
+function makeTarball(work, dir, name, version, requestedName = name, extra = {}) {
   const slug = dir.replaceAll('/', '-');
   const sourceRoot = path.join(work, 'src', slug);
   fs.mkdirSync(path.join(sourceRoot, 'package'), { recursive: true });
-  fs.writeFileSync(path.join(sourceRoot, 'package/package.json'), JSON.stringify({ name: requestedName, version }));
+  fs.writeFileSync(path.join(sourceRoot, 'package/package.json'), JSON.stringify({ name: requestedName, version, ...extra }));
   const filename = `${name.replace(/^@/, '').replaceAll('/', '-')}-${version}.tgz`;
   const tarball = path.join(work, 'artifact', filename);
   const result = spawnSync('tar', ['-czf', tarball, '-C', sourceRoot, 'package'], { encoding: 'utf8' });
@@ -125,7 +129,7 @@ function makeTarball(work, dir, name, version, requestedName = name) {
   };
 }
 
-function makeFixture() {
+function makeFixture(options = {}) {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-broker-'));
   const artifactDir = path.join(work, 'artifact');
   fs.mkdirSync(artifactDir, { recursive: true });
@@ -134,7 +138,14 @@ function makeFixture() {
     'packages/shared': '@hunter-mate/shared',
     'packages/cli': 'hunter-mate',
   };
-  const packages = HUNTER_MATE_RELEASE_CONTRACT.packages.map((dir) => makeTarball(work, dir, names[dir], '9.9.9'));
+  const packages = HUNTER_MATE_RELEASE_CONTRACT.packages.map((dir) => makeTarball(
+    work,
+    dir,
+    names[dir],
+    '9.9.9',
+    names[dir],
+    dir === 'packages/cli' ? options.cliExtra : undefined,
+  ));
   const cli = packages.find((entry) => entry.dir === 'packages/cli');
   const now = Date.now();
   const evidence = {
@@ -266,6 +277,17 @@ expectReject('expired QA evidence', (f) => {
   f.metadata.qaEvidence.sha256 = sha256(path.join(f.artifactDir, 'evidence.json'));
   fs.writeFileSync(path.join(f.artifactDir, 'metadata.json'), JSON.stringify(f.metadata));
 });
+
+{
+  const evil = makeFixture({ cliExtra: { publishConfig: { registry: 'https://evil.example/' } } });
+  assert.throws(
+    () => validate(evil),
+    /publishConfig\.registry\/tag is forbidden/,
+    'publishConfig registry must be rejected',
+  );
+  fs.rmSync(evil.work, { recursive: true, force: true });
+  console.log('ok - rejects tarball publishConfig registry override');
+}
 
 const { runRelease } = await import('./local-pipeline.mjs');
 process.env.FACTORY_PIPELINE_ROOT = path.join(fixture.work, 'pipeline-root');
