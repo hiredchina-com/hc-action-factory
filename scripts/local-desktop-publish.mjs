@@ -16,7 +16,11 @@
 //     latest.yml / latest-mac.yml(electron-updater 清单,根目录)
 //   ⑤调 qiniu-desktop-release.mjs 一把梭(顺序铁律在其内部:主包→载体→清单→latest.json)
 //   ⑥效应端读回(hard-rule 32):CDN latest.json + dev-ops API 双版本一致 +
-//     二进制首 4MB range 拉与本地逐字节一致
+//     二进制读回校验(优先首 4MB Range 逐字节;CDN 冷资源忽略 Range 返回 200
+//     整包时先用 Content-MD5 做整包比对,再退整包 sha256,见
+//     local-desktop-publish-integrity.mjs)
+//   ⑦幂等早退(2026-12-05 hmd 0.3.38 事故):CDN latest.json 版本已等于/新于本
+//     run 版本时直接标记 handled,不再下载/上传;watch 重试不再重烧 ~3GB
 //
 // 用法:
 //   node scripts/local-desktop-publish.mjs --run <run-id> [--notes "…"] [--dry-run]
@@ -25,7 +29,6 @@
 // 环境:gh CLI 已登录(拉工件签名 URL);QINIU_ACCESS_KEY/QINIU_SECRET_KEY 来自
 // 环境变量或工厂仓 .env.local(0600,不进 git)。watch 模式建议 launchd 常驻:
 //   scripts/hmd-local-publish-watch.plist(本目录) → ~/Library/LaunchAgents + launchctl load
-import { createHash } from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -33,6 +36,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sh } from './local-desktop-publish-command.mjs';
 import { createGithubJson } from './local-desktop-publish-github.mjs';
+import { hashFile, verifyRemoteBinary, remoteObjectSize } from './local-desktop-publish-integrity.mjs';
+import { decideIdempotentExit } from './local-desktop-publish-idempotency.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const FACTORY_ROOT = path.resolve(SCRIPT_DIR, '..');
@@ -72,11 +77,6 @@ function loadKeys() {
 function log(msg) { console.log(`[hmd-local-publish] ${msg}`); }
 function die(msg) { console.error(`✗ [hmd-local-publish] ${msg}`); process.exit(1); }
 const CHILD_TIMEOUT_MS = 60 * 1000;
-// 二进制输出禁 utf8 解码(编码字符串会毁字节,range 读回校验必须走这个)
-// maxBuffer 必须 > 4MB range 载荷(execFileSync 默认 1MB,2026-11-15 实战 ENOBUFS)
-function shRaw(cmd, args, opts = {}) {
-  return execFileSync(cmd, args, { maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], timeout: CHILD_TIMEOUT_MS, ...opts });
-}
 let cachedGithubToken = null;
 function githubToken(trace = 'gh auth token bootstrap') {
   if (cachedGithubToken) return cachedGithubToken;
@@ -89,19 +89,6 @@ const ghJson = createGithubJson({
   repo: REPO,
   tokenProvider: () => githubToken(),
 });
-function hashFile(algo, file) {
-  const h = createHash(algo);
-  const fd = fs.openSync(file, 'r');
-  const buf = Buffer.alloc(8 * 1024 * 1024);
-  try {
-    for (;;) {
-      const n = fs.readSync(fd, buf, 0, buf.length, null);
-      if (n === 0) break;
-      h.update(buf.subarray(0, n));
-    }
-  } finally { fs.closeSync(fd); }
-  return h;
-}
 function sha256Hex(file) { return hashFile('sha256', file).digest('hex'); }
 function sha512B64(file) { return hashFile('sha512', file).digest('base64'); }
 
@@ -198,6 +185,29 @@ async function downloadSegmented(art, signedUrl, destZip, segmentsDir) {
   if (fs.statSync(destZip).size !== total) die(`${art.name} 拼装后大小不符:${fs.statSync(destZip).size} ≠ ${total}`);
 }
 
+// 小工件(appcast ~1KB)不值得开 16 段并发;直拉一次并做 zip/大小校验。
+// 大工件(1GB)仍走分段并发断点续传。
+const SMALL_ARTIFACT_BYTES = 8 * 1024 * 1024;
+
+function downloadSmallArtifact(art, destZip) {
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    try {
+      const url = resolveSignedUrl(art.id, { phase: 'small', attempt });
+      sh('curl', ['-fsS', '--max-time', '300', '-o', destZip, url], {
+        timeout: 120 * 1000,
+        trace: `curl artifact ${art.name} small attempt=${attempt}`,
+      });
+      const size = fs.existsSync(destZip) ? fs.statSync(destZip).size : -1;
+      if (size === art.size_in_bytes && zipIntact(destZip)) return;
+      fs.rmSync(destZip, { force: true });
+      throw new Error(`下载后校验不符(size=${size} 期望=${art.size_in_bytes})`);
+    } catch (error) {
+      fs.rmSync(destZip, { force: true });
+      if (attempt === 3) throw error;
+    }
+  }
+}
+
 function downloadArtifact(art, destZip) {
   // 断点续传陷阱:存在≠完整(上次被杀留下半截)。unzip -t 验不过就删了重下。
   if (fs.existsSync(destZip) && fs.statSync(destZip).size > 0 && zipIntact(destZip)) {
@@ -207,6 +217,11 @@ function downloadArtifact(art, destZip) {
   if (fs.existsSync(destZip)) {
     log(`  存在但 zip 不完整(上次中断),删了重下:${path.basename(destZip)}`);
     fs.rmSync(destZip);
+  }
+  if (art.size_in_bytes <= SMALL_ARTIFACT_BYTES) {
+    downloadSmallArtifact(art, destZip);
+    log(`  ✓ ${art.name} ${art.size_in_bytes} 字节(小工件直拉)`);
+    return Promise.resolve();
   }
   const segmentsDir = `${destZip}.segs`;
   fs.rmSync(segmentsDir, { recursive: true, force: true });
@@ -264,6 +279,46 @@ function globOne(dir, re) {
   return path.join(dir, hit[0]);
 }
 
+// ── 版本解析与幂等早退(2026-12-05 hmd 0.3.38 事故)───────────────────
+// 版本号不再等三个 1GB 主工件下载完才从 dmg 名解析:appcast 工件仅 ~1KB,
+// 先拉它即可拿到版本,用于「CDN 已在线则早退」。dmg 名解析仍保留作交叉校验。
+async function resolveRunVersion(artCast, wd, dirCast) {
+  const zip = path.join(wd, 'appcast-arm64.zip');
+  await downloadArtifact(artCast, zip);
+  sh('unzip', ['-o', '-q', zip, '-d', dirCast], { timeout: 60 * 1000, trace: 'unzip appcast-arm64' });
+  const xml = fs.readFileSync(globOne(dirCast, /^appcast-.*\.xml$/), 'utf8');
+  const m = xml.match(/<sparkle:shortVersionString>\s*([0-9]+\.[0-9]+\.[0-9]+)/)
+    || xml.match(/<title>\s*([0-9]+\.[0-9]+\.[0-9]+)\s*<\/title>/);
+  if (!m) die('从 appcast 解析版本失败');
+  return m[1];
+}
+
+function fetchCdnLatest({ attempts = 3 } = {}) {
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return JSON.parse(sh('curl', ['-fsS', '--max-time', '20', `${CDN_BASE}/${KEY_PREFIX}/latest.json?_=${Date.now()}`]));
+    } catch {
+      if (attempt < attempts) execFileSync('sleep', ['1']);
+    }
+  }
+  return null;
+}
+
+// 早退前的最小效应端证据:清单里每个资产在 CDN 上都存在且大小与清单一致。
+// 若大小不符(半同步/错包),不能早退,继续走完整发布(重传修复)。
+function verifyPublishedAssets(latest) {
+  const entries = Object.entries(latest?.assets || {});
+  if (entries.length === 0) return { checked: 0, problems: ['latest.json 无 assets(清单异常)'] };
+  const problems = [];
+  for (const [kind, asset] of entries) {
+    if (!asset?.url) { problems.push(`${kind} 清单缺 url`); continue; }
+    const size = remoteObjectSize(asset.url);
+    if (size == null) problems.push(`${kind} HEAD 失败`);
+    else if (asset.size != null && size !== asset.size) problems.push(`${kind} 大小=${size} ≠ 清单 ${asset.size}`);
+  }
+  return { checked: entries.length, problems };
+}
+
 // ── 主流程:一次发布 ─────────────────────────────────────────────
 async function publishOne(runId, watchNotes, force) {
   log(`═══ 发布 run ${runId} ${DRY_RUN ? '(dry-run,不上传)' : ''} ═══`);
@@ -281,18 +336,44 @@ async function publishOne(runId, watchNotes, force) {
   const artArm = pick('mac-arm64'), artX64 = pick('mac-x64'), artWin = pick('win-exe');
   const artCastA = pick('appcast-arm64'), artCastX = pick('appcast-x64');
 
-  // 版本号从 arm64 dmg 工件名解析(单一事实源,避免参数漂移)
+  // 版本号先用 appcast(~1KB)解析,再做幂等早退;三个 1GB 主工件等早退判断之后再下。
   const wd = path.join('/tmp', `hmd-local-release-${runId}`);
   fs.mkdirSync(wd, { recursive: true });
   const dirArm = path.join(wd, 'mac-arm64'), dirX64 = path.join(wd, 'mac-x64'),
     dirWin = path.join(wd, 'win-exe'), dirCastA = path.join(wd, 'appcast-arm64'), dirCastX = path.join(wd, 'appcast-x64');
   for (const d of [dirArm, dirX64, dirWin, dirCastA, dirCastX]) fs.mkdirSync(d, { recursive: true });
+  const v = await resolveRunVersion(artCastA, wd, dirCastA);
+
+  // ── 幂等早退(2026-12-05 hmd 0.3.38 事故止损点)────────────────────
+  // 上次发布可能「上传成功但读回失败」;watch 30min 后重试时若版本已在线,
+  // 绝不能再下 2.6GB + 传 3GB。这里只做轻量效应端证据(HEAD 每个资产大小与
+  // 清单一致)后直接标记 handled;dry-run 例外(显式要看完整清单)。
+  if (!DRY_RUN) {
+    const live = fetchCdnLatest();
+    const assetCheck = live?.version === v ? verifyPublishedAssets(live) : null;
+    const decision = decideIdempotentExit({ liveVersion: live?.version, runVersion: v, assetCheck });
+    if (decision.action === 'skip') {
+      if (decision.reason === 'superseded') {
+        log(`⏭ 幂等早退:线上 v${decision.liveVersion} 已新于本 run 的 v${v},跳过旧版本发布`);
+      } else {
+        log(`⏭ 幂等早退:CDN latest.json 已是 v${v},${decision.assetsChecked} 个资产 HEAD 大小一致;不下载、不上传`);
+      }
+      fs.rmSync(wd, { recursive: true, force: true });
+      return {
+        version: v, workdir: wd, files: null, alreadyLive: true,
+        ...(decision.liveVersion ? { supersededBy: decision.liveVersion } : {}),
+        ...(decision.assetsChecked != null ? { assetsChecked: decision.assetsChecked } : {}),
+      };
+    }
+    if (decision.reason === 'asset-check-failed') {
+      log(`⚠ CDN latest.json 已是 v${v},但资产读回异常(${decision.problems.join(';')})——继续完整发布以重传修复`);
+    }
+  }
 
   await Promise.all([
     downloadArtifact(artArm, path.join(wd, 'mac-arm64.zip')),
     downloadArtifact(artX64, path.join(wd, 'mac-x64.zip')),
     downloadArtifact(artWin, path.join(wd, 'win-exe.zip')),
-    downloadArtifact(artCastA, path.join(wd, 'appcast-arm64.zip')),
     downloadArtifact(artCastX, path.join(wd, 'appcast-x64.zip')),
   ]);
   for (const [zip, dir] of [[path.join(wd, 'mac-arm64.zip'), dirArm], [path.join(wd, 'mac-x64.zip'), dirX64],
@@ -304,10 +385,12 @@ async function publishOne(runId, watchNotes, force) {
     });
   }
 
-  const v = (() => {
+  // 交叉校验:appcast 版本必须与 dmg 文件名一致(防工件错配/参数漂移)
+  const vFromDmg = (() => {
     const m = path.basename(globOne(dirArm, /\.dmg$/)).match(/-(\d+\.\d+\.\d+)-?/);
     return m ? m[1] : die('从 dmg 文件名解析版本失败');
   })();
+  if (vFromDmg !== v) die(`版本交叉校验失败:appcast=${v} ≠ dmg 文件名=${vFromDmg}`);
 
   const files = {
     arm64Dmg: { path: globOne(dirArm, /-arm64\.dmg$/) },
@@ -373,7 +456,12 @@ async function publishOne(runId, watchNotes, force) {
   if (up.status === 2) log('⚠ 上传完成但有降级(IAM 无 list/fusion 权限,旧版清理/CDN 刷新跳过——已知,不阻断)');
 
   // ── 效应端读回(hard-rule 32:断言成功必须读回,不看退出码)─────────────────
-  readback(v, files);
+  try {
+    readback(v, files);
+  } catch (error) {
+    error.phase = error.phase || 'readback';
+    throw error;
+  }
   log(`✅ v${v} 发布完成并已读回验证`);
   // 成功即清工件(每版本 ~3.4GB,/tmp 不养闲人);失败保留现场供排查
   fs.rmSync(wd, { recursive: true, force: true });
@@ -388,21 +476,19 @@ function readback(v, files) {
   const api = JSON.parse(sh('curl', ['-fsS', '--max-time', '30', DEVOPS_API]));
   if (api.version !== v) die(`dev-ops API 版本=${api.version} ≠ ${v}`);
   log(`✓ 读回:CDN latest.json + dev-ops API 均为 v${v}`);
-  // 二进制首 4MB range 拉与本地逐字节一致(防清单对、包错/半同步)
-  const RANGE = 4 * 1024 * 1024;
+  // 二进制读回(防清单对、包错/半同步):
+  //   206 → 首 4MB 逐字节;200(七牛/CF 冷资源忽略 Range)→ Content-MD5 整包比对,
+  //   头不可用再整包 sha256。响应体只落临时文件,不进 Node 堆(2026-12-05 ENOBUFS 修复)。
+  const results = [];
   for (const [key, f] of [['mac arm64 dmg', files.arm64Dmg], ['mac x64 dmg', files.x64Dmg], ['win exe', files.winExe]]) {
     const url = `${CDN_BASE}/${KEY_PREFIX}/v${v}/${encodeURIComponent(f.name)}`;
-    const remote = shRaw('curl', ['-fsS', '--max-time', '60', '-r', `0-${RANGE - 1}`, url]);
-    const fd = fs.openSync(f.path, 'r');
-    const local = Buffer.alloc(RANGE);
-    const n = fs.readSync(fd, local, 0, RANGE, 0);
-    fs.closeSync(fd);
-    const localHead = local.subarray(0, n);
-    if (remote.length !== localHead.length || !remote.equals(localHead)) {
-      die(`${key} 首 ${RANGE / 1048576}MB CDN 与本地逐字节不一致(半同步/错包!)`);
-    }
-    log(`✓ 读回:${key} 首 ${RANGE / 1048576}MB 逐字节一致`);
+    const result = verifyRemoteBinary({
+      url, filePath: f.path, label: key, expectedSha256: f.sha256, log,
+    });
+    results.push({ key, ...result });
   }
+  log(`✓ 二进制读回方式:${results.map((r) => `${r.key}=${r.method}`).join(', ')}`);
+  return results;
 }
 
 // ── watch 模式:轮询新 green build,自动发布(可重入:状态文件记已处理 run)──
@@ -413,12 +499,6 @@ function saveState(s) {
   fs.mkdirSync(path.dirname(WATCH_STATE), { recursive: true });
   fs.writeFileSync(WATCH_STATE, JSON.stringify(s, null, 2), { mode: 0o600 });
 }
-function liveVersion() {
-  try {
-    return JSON.parse(sh('curl', ['-fsS', '--max-time', '15', `${CDN_BASE}/${KEY_PREFIX}/latest.json?_=${Date.now()}`])).version;
-  } catch { return null; }
-}
-
 // desktop-build 无独立 run(workflow_call 归入 router run,工件也挂在 router run 下),
 // 只能靠 job 名识别;旧 handoff 时代的成功构建 run conclusion=failure(含已死 handoff),
 // 故只看构建腿 job 成败 + 工件齐全 + 版本未在线,三重护栏,不依赖 run conclusion。
@@ -473,7 +553,7 @@ async function watch() {
         if (legs && legs.pending) continue;         // jobs 未注册,下轮再看(不标 skipped)
         if (!legs) { state.handled[r.id] = { skipped: 'non-desktop' }; saveState(state); continue; }
         if (legs.ok !== legs.legs) continue;         // 构建腿未全绿,等 release-watch 重试救活
-        todo = { run: r, live: liveVersion() };
+        todo = { run: r };                          // 幂等判断下沉到 publishOne(先读 appcast 版本)
         break;                                     // 一次只发一个,发完下轮继续
       }
       if (runs.length === 0) saveState(state);
@@ -484,18 +564,33 @@ async function watch() {
     }
     beat();                                        // 扫描阶段走完(无论有无异常)= 进程活着,刷新心跳
     if (todo) {
-      const { run, live } = todo;
+      const { run } = todo;
       try {
         const res = await publishOne(run.id, '', true);
-        if (res.version === live) {
-          log(`run ${run.id} → v${res.version} 已在线,标记处理(幂等)`);
-          state.handled[run.id] = { version: res.version, alreadyLive: true };
+        if (res.alreadyLive) {
+          if (res.supersededBy) {
+            log(`run ${run.id} → v${res.version} 已被线上 v${res.supersededBy} 取代,标记处理(不发布旧版)`);
+          } else {
+            log(`run ${run.id} → v${res.version} 已在线上,标记处理(幂等早退,不下载不上传)`);
+          }
+          state.handled[run.id] = {
+            version: res.version,
+            alreadyLive: true,
+            ...(res.supersededBy ? { supersededBy: res.supersededBy } : {}),
+            ...(res.assetsChecked != null ? { assetsChecked: res.assetsChecked } : {}),
+          };
         } else {
           state.handled[run.id] = { version: res.version, publishedAt: new Date().toISOString() };
         }
       } catch (e) {
-        log(`❌ run ${run.id} 自动发布失败:${e.message}(冷却 30min 后重试)`);
-        state.handled[run.id] = { failedAt: new Date().toISOString(), retryAfterMs: 30 * 60 * 1000 };
+        const phase = e.phase || 'unknown';
+        log(`❌ run ${run.id} 自动发布失败(phase=${phase}):${e.message}(冷却 30min 后重试)`);
+        state.handled[run.id] = {
+          failedAt: new Date().toISOString(),
+          retryAfterMs: 30 * 60 * 1000,
+          phase,
+          error: String(e.message).slice(0, 300),
+        };
       }
       saveState(state);
     }

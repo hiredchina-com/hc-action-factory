@@ -27,6 +27,7 @@
 // 环境变量(工厂仓 GitHub Secrets):QINIU_ACCESS_KEY / QINIU_SECRET_KEY
 // FID-121 教训:runner→七牛上传域间歇被封,走 curl + up 主机 fallback 链。
 import { createHmac } from 'node:crypto';
+import { remoteContentLength } from './qiniu-object-size.mjs';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -222,17 +223,27 @@ async function uploadFileV1Blocks(key, filePath) {
   } finally { fs.closeSync(fd); }
 }
 
+/** 断点续跑判据:管理接口 stat 优先;stat 401(本机 IAM 无 list/stat 权限实证)
+ *  回落到公开 CDN HEAD。版本 key 不可变,同尺寸即视为同一产物(与 stat 判据一致)。 */
+function remoteObjectSize(key) {
+  try {
+    const st = qboxStat(key);
+    if (typeof st.fsize === 'number') return st.fsize;
+  } catch { /* 不存在或无管理权限 */ }
+  return remoteContentLength(`${BASE_URL}/${key}`);
+}
+
 async function uploadFile(key, filePath) {
   // 断点续跑(v0.3.2 二轮实证):job 6h 硬杀后重跑,已完成的大文件整传浪费窗口期带宽
   // (arm64 dmg 835MB 已落,重跑又传一遍 = 白烧 25min)。服务端同尺寸对象即跳过;
-  // 版本 key 不可变,同尺寸视为同一产物。stat 401/404(无管理权限/不存在)→ 正常上传。
-  try {
-    const st = qboxStat(key);
-    if (st.fsize === fs.statSync(filePath).size) {
-      console.log(`⏭ ${key} 已存在(尺寸一致 ${st.fsize}),跳过上传`);
-      return { skipped: true };
-    }
-  } catch { /* 不存在或无权限 → 正常上传 */ }
+  // 版本 key 不可变,同尺寸视为同一产物。stat 401/404(无管理权限/不存在)时
+  // 回落到 CDN HEAD 复核,避免「无管理权限就重复整包上传」(2026-12-05 重试 ~3GB 事故)。
+  const localSize = fs.statSync(filePath).size;
+  const remoteSize = remoteObjectSize(key);
+  if (remoteSize != null && remoteSize === localSize) {
+    console.log(`⏭ ${key} 已存在(尺寸一致 ${remoteSize}),跳过上传`);
+    return { skipped: true };
+  }
   // 路径优先级(2026-11-07 v0.3.2 实证重排):v1 并发块(12 连接聚合,窗口期 ~2MB/s+,650MB≈数min)
   // → v2 分片(单连接顺序,节流下会磨死,仅作兜底)→ 单连接 form(保底)。
   // 原顺序 v2 优先:v2 顺序片 5min/片 × 100 片 + 共用 1h token 过期 401 死循环,
