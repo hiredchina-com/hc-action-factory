@@ -237,11 +237,24 @@ jobs:
           # hmh#58/0.1.17 实证:本地 pack 源码目录打出 2.4kB 残缺包(files 限定
           # dist/ 而本 job 不构建);改从 registry 拉已发布 tgz(脚本内 24 次线性退避
           # 5s→30s ≈11min 预算吞索引延迟——0.1.29/0.1.30 实证 12×5s 不够),镜像===用户实际装到的包
-          node qiniu-release-mirror.mjs \
+          # GitHub Actions run step 默认 shell 是 bash -e,不能写成 `node ...; rc=$?`
+          # (脚本退出 2 会在赋值前就被 -e 中止,降级处理永远走不到);用 if/else 捕获。
+          if node qiniu-release-mirror.mjs \
             --dir "$DIR" \
             --pack-spec "${NAME}@${VERSION}" \
             --version "$VERSION" \
             --bucket "$(jq -r '.bucket // "hcweb-temp-file"' <<< "$MIRROR")" \
             --key-prefix "$(jq -r '.key_prefix // "releases"' <<< "$MIRROR")" \
             --keep "$(jq -r '.keep // 5' <<< "$MIRROR")" \
-            --base-url "$(jq -r '.base_url // "https://tempfile.hiredchina.com"' <<< "$MIRROR")"
+            --base-url "$(jq -r '.base_url // "https://tempfile.hiredchina.com"' <<< "$MIRROR")"; then
+            rc=0
+          else
+            rc=$?
+          fi
+          # 退出码约定同 qiniu-release-mirror:0 全绿;2 有降级(管理接口 401/fusion 刷新失败,
+          # tgz/latest.json 已写入——见 run 50265007132);1 硬失败。2 视为成功但留警告。
+          if [ "$rc" -eq 2 ]; then
+            echo "::warning::qiniu-mirror-backfill ${VERSION} 镜像完成但有降级项(见上方 ⚠ 日志)"
+            exit 0
+          fi
+          exit "$rc"
