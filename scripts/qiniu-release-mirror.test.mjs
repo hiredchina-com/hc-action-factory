@@ -107,10 +107,13 @@ test('七牛 ETag 算法与官方 qetag 一致(≤4MB / >4MB 分块)', (t) => {
   assert.equal(qiniuEtagFile(bigFile), 'lgncbbZdKxcTzCACSLIvsek6wGWP');
 });
 
-test('uploadTimeoutSec:小文件 70s 下限,5MB 按 32KB/s 估算,大文件 180s 封顶', () => {
+test('uploadTimeoutSec:小文件 70s 下限,16KB/s 保守估算,大文件 900s 封顶', () => {
   assert.equal(uploadTimeoutSec(0), 70);
-  assert.equal(uploadTimeoutSec(5 * 1024 * 1024), 160);
-  assert.equal(uploadTimeoutSec(20 * 1024 * 1024), 180);
+  assert.equal(uploadTimeoutSec(1024 * 1024), 70);
+  assert.equal(uploadTimeoutSec(5 * 1024 * 1024), 320);
+  assert.equal(uploadTimeoutSec(10 * 1024 * 1024), 640);
+  assert.equal(uploadTimeoutSec(30 * 1024 * 1024), 900);
+  assert.equal(uploadTimeoutSec(100 * 1024 * 1024), 900);
 });
 
 test('buildUploadPlan:每主机 direct×2 → tunnel×2(仅配了映射的主机)', () => {
@@ -379,6 +382,15 @@ test('默认 curl 调用:正常成功解析 JSON;exit 28 超时后仍由 stat �
   assert.ok(args.some((a) => a.startsWith(`token=${AK}:`)));
   assert.ok(args.includes(`key=${KEY}`));
   assert.ok(args.includes(`file=@${file}`));
+
+  // 大文件按 16KB/s 估算:10MB → --max-time 640
+  const bigFile = path.join(bin, 'big-10mb.tgz');
+  const fd = fs.openSync(bigFile, 'w');
+  fs.ftruncateSync(fd, 10 * 1024 * 1024);
+  fs.closeSync(fd);
+  await uploadFile(KEY, bigFile, uploadOpts({ statBaseUrl: 'http://127.0.0.1:1' }));
+  const bigArgs = fs.readFileSync(argsFile, 'utf8').trim().split('\n');
+  assert.equal(bigArgs[bigArgs.indexOf('--max-time') + 1], '640');
 
   process.env.FAKE_CURL_MODE = 'timeout';
   const data = Buffer.from('default curl timeout payload');

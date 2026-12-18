@@ -143,11 +143,16 @@ const STAT_TIMEOUT_MS = 10_000;
 const READBACK_TIMEOUT_MS = 30_000;
 
 const UPLOAD_MIN_TIMEOUT_SEC = 70;
-const UPLOAD_MAX_TIMEOUT_SEC = 180;
+const UPLOAD_MAX_TIMEOUT_SEC = 900;
+const UPLOAD_MIN_RATE_BYTES_PER_SEC = 16 * 1024;
 
+/** 单次 curl 上传超时:下限 70s;按 16KB/s 保守吞吐估算(hm 5.1MB 实测 ~60s、
+ *  pdfjs-dist 10.3MB 超 180s 才落盘、hmh 1.3.0 全仓 tarball 更大,180s 上限
+ *  导致每次 --max-time 180 全超时),上限 900s 防单次押注过久;execFileSync
+ *  兜底 +20s 同步(EVIDENCE: run 50259646782)。 */
 export function uploadTimeoutSec(fileSize) {
   const size = Number(fileSize) || 0;
-  return Math.min(UPLOAD_MAX_TIMEOUT_SEC, Math.max(UPLOAD_MIN_TIMEOUT_SEC, Math.ceil(size / (32 * 1024))));
+  return Math.min(UPLOAD_MAX_TIMEOUT_SEC, Math.max(UPLOAD_MIN_TIMEOUT_SEC, Math.ceil(size / UPLOAD_MIN_RATE_BYTES_PER_SEC)));
 }
 
 export function buildUploadPlan(uploadHosts, connectToMap = {}) {

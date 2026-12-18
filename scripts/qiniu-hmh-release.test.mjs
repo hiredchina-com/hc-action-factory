@@ -110,10 +110,32 @@ test('hmh tarball ETag 与七牛 qetag 官方向量一致(≤4MB / >4MB)', (t) =
   assert.equal(qiniuEtagFile(bigFile), 'lgncbbZdKxcTzCACSLIvsek6wGWP');
 });
 
-test('uploadTimeoutSec:下限 70s,按 32KB/s 估算,上限 180s', () => {
+test('uploadTimeoutSec:下限 70s,按 16KB/s 保守估算,上限 900s', () => {
   assert.equal(uploadTimeoutSec(0), 70);
-  assert.equal(uploadTimeoutSec(5 * 1024 * 1024), 160);
-  assert.equal(uploadTimeoutSec(20 * 1024 * 1024), 180);
+  assert.equal(uploadTimeoutSec(1024 * 1024), 70);
+  assert.equal(uploadTimeoutSec(5 * 1024 * 1024), 320);
+  assert.equal(uploadTimeoutSec(10 * 1024 * 1024), 640);
+  assert.equal(uploadTimeoutSec(30 * 1024 * 1024), 900);
+  assert.equal(uploadTimeoutSec(100 * 1024 * 1024), 900);
+});
+
+test('uploadFile 对大文件使用缩放后的 maxTimeSec(10MB→640s,30MB→900s)', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qiniu-hmh-sparse-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const seen = [];
+  for (const [name, mb, expected] of [['10mb.tgz', 10, 640], ['30mb.tgz', 30, 900]]) {
+    const file = path.join(dir, name);
+    const fd = fs.openSync(file, 'w');
+    fs.ftruncateSync(fd, mb * 1024 * 1024);
+    fs.closeSync(fd);
+    await uploadFile(KEY, file, uploadOpts({
+      execUpload: (args) => {
+        seen.push(args.maxTimeSec);
+        return JSON.stringify({ key: args.key, hash: 'ok' });
+      },
+    }));
+    assert.equal(seen[seen.length - 1], expected);
+  }
 });
 
 test('buildUploadPlan:hmh 三主机 direct×2 → tunnel×2(仅配了映射的主机)', () => {
@@ -415,6 +437,13 @@ test('hmh-release workflow:隧道 step 位于 Publish 前,secrets/映射正确,�
   assert.match(tunnelBlock, /127\.0\.0\.1:18082:up\.qiniup\.com:443/);
   assert.match(tunnelBlock, /QINIU_UPLOAD_CONNECT_TO_MAP=up-z2\.qiniup\.com=127\.0\.0\.1:18080,up-z0\.qiniup\.com=127\.0\.0\.1:18081,up\.qiniup\.com=127\.0\.0\.1:18082/);
   assert.match(tunnelBlock, />>\s*"\$GITHUB_ENV"/);
+  // 隧道守护:ssh 退出后自动重建,持续整个 job
+  assert.match(tunnelBlock, /cat > \/tmp\/qiniu-tunnel\.sh <<'EOF'/);
+  assert.match(tunnelBlock, /while true; do/);
+  assert.match(tunnelBlock, /-o ExitOnForwardFailure=yes/);
+  assert.match(tunnelBlock, /-o ServerAliveInterval=30/);
+  assert.match(tunnelBlock, /-o ServerAliveCountMax=3/);
+  assert.match(tunnelBlock, /nohup \/tmp\/qiniu-tunnel\.sh >\/dev\/null 2>&1 <\/dev\/null &/);
 
   // 仅 release job,step 总数保持 5(2 checkout + pack + tunnel + publish)
   const jobsBlock = wf.slice(wf.indexOf('\njobs:'));
