@@ -1,0 +1,231 @@
+name: qiniu-mirror-backfill
+
+# 为【已发布】版本手动重跑七牛 CDN 镜像 / 补 latest.json(仅 workflow_dispatch)。
+#
+# 背景:pnpm-release.yml 的 cdn_mirror job 是发布后增强通道(continue-on-error)。
+# runner→七牛 up* 上传域偶发被掐时,tgz 可能已落 CDN 但步骤 exit 1、latest.json
+# 未更新(hunter-mate 0.1.47 / 0.1.46 实证)。本 workflow 复用同一
+# scripts/qiniu-release-mirror.mjs:从 npm registry 拉已发布 tgz → 上传 tgz +
+# 镜像 nativeDeps → 写并上传 latest.json → prune → CDN refresh。
+#
+# 与 pnpm-release.yml cdn_mirror 的关系:
+# - 步骤顺序、脚本参数拼法、SSH 隧道映射与 secrets 名逐项对齐;本文件不修改
+#   pnpm-release.yml,也不触发 npm publish / GitHub Release / 其他 workflow。
+# - scripts/test-qiniu-mirror-backfill.mjs 断言两边 cdn_mirror 参数映射、脚本
+#   调用与隧道配置一致,防止漂移。
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: "已发布包所在的目标仓(owner/name)"
+        required: true
+        type: string
+        default: "hiredchina-com/hunter-mate"
+      ref:
+        description: "目标仓 ref(branch/tag;sha 非空时忽略)"
+        required: true
+        type: string
+        default: "main"
+      sha:
+        description: "可选:目标仓 commit SHA(非空时优先于 ref)"
+        required: false
+        type: string
+        default: ""
+      version:
+        description: "已发布的 semver 版本(如 0.1.47)"
+        required: true
+        type: string
+      package_dir:
+        description: "package.json 所在目录(相对目标仓根)"
+        required: true
+        type: string
+        default: "packages/cli"
+      bucket:
+        description: "七牛 bucket"
+        required: true
+        type: string
+        default: "hiredchina-npm-mirror"
+      key_prefix:
+        description: "七牛 key 前缀"
+        required: true
+        type: string
+        default: "packages/hunter-mate-releases"
+      keep:
+        description: "保留最近 N 个主包 tgz"
+        required: true
+        type: string
+        default: "3"
+      base_url:
+        description: "CDN 对外基址(https origin,可带尾斜杠)"
+        required: true
+        type: string
+        default: "https://npm.hiredchina.com"
+
+concurrency:
+  group: qiniu-mirror-backfill-${{ inputs.repository }}-${{ inputs.key_prefix }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  backfill:
+    name: Backfill Qiniu CDN mirror + latest.json
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate inputs
+        id: validate
+        env:
+          INPUT_REPOSITORY: ${{ inputs.repository }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_SHA: ${{ inputs.sha }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PACKAGE_DIR: ${{ inputs.package_dir }}
+          INPUT_BUCKET: ${{ inputs.bucket }}
+          INPUT_KEY_PREFIX: ${{ inputs.key_prefix }}
+          INPUT_KEEP: ${{ inputs.keep }}
+          INPUT_BASE_URL: ${{ inputs.base_url }}
+        run: |
+          set -euo pipefail
+          fail() { echo "✗ $*" >&2; exit 1; }
+
+          printf '%s' "$INPUT_REPOSITORY" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$' \
+            || fail "repository 必须形如 owner/name: $INPUT_REPOSITORY"
+          printf '%s' "$INPUT_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$' \
+            || fail "version 必须为 semver(如 0.1.47): $INPUT_VERSION"
+          printf '%s' "$INPUT_PACKAGE_DIR" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$' \
+            || fail "package_dir 必须为安全的相对路径: $INPUT_PACKAGE_DIR"
+          printf '%s' "$INPUT_BUCKET" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*$' \
+            || fail "bucket 含非法字符: $INPUT_BUCKET"
+          printf '%s' "$INPUT_KEY_PREFIX" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$' \
+            || fail "key_prefix 必须为安全的相对前缀: $INPUT_KEY_PREFIX"
+          printf '%s' "$INPUT_KEEP" | grep -Eq '^[0-9]+$' || fail "keep 必须为正整数: $INPUT_KEEP"
+          [ "$INPUT_KEEP" -ge 1 ] && [ "$INPUT_KEEP" -le 100 ] || fail "keep 必须在 1..100 之间: $INPUT_KEEP"
+          printf '%s' "$INPUT_BASE_URL" | grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$' \
+            || fail "base_url 必须为无路径的 https origin: $INPUT_BASE_URL"
+
+          RESOLVED_REF="$INPUT_REF"
+          if [ -n "$INPUT_SHA" ]; then
+            printf '%s' "$INPUT_SHA" | grep -Eq '^[0-9a-fA-F]{7,40}$' \
+              || fail "sha 必须为 7-40 位十六进制: $INPUT_SHA"
+            RESOLVED_REF="$INPUT_SHA"
+          else
+            printf '%s' "$INPUT_REF" | grep -Eq '^[A-Za-z0-9._/@+-]+$' \
+              || fail "ref 含非法字符: $INPUT_REF"
+            case "$INPUT_REF" in
+              -*|*..*|*//*) fail "ref 非法: $INPUT_REF" ;;
+            esac
+          fi
+
+          echo "repository=$INPUT_REPOSITORY" >> "$GITHUB_OUTPUT"
+          echo "ref=$RESOLVED_REF" >> "$GITHUB_OUTPUT"
+          echo "✓ inputs valid: repository=$INPUT_REPOSITORY ref=$RESOLVED_REF version=$INPUT_VERSION package_dir=$INPUT_PACKAGE_DIR bucket=$INPUT_BUCKET key_prefix=$INPUT_KEY_PREFIX keep=$INPUT_KEEP base_url=$INPUT_BASE_URL"
+
+      # FID-024 iter18:镜像脚本经 gh api 按内容取到 workspace(actions/checkout 在目标
+      # 路径非空时无条件 "Deleting the contents of workspace",clean:false 也救不了,
+      # 工厂仓任何检出顺序都会被清;三轮实证)。脚本 cwd=根,--dir 用根相对路径。
+      - name: Checkout target repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.validate.outputs.repository }}
+          ref: ${{ steps.validate.outputs.ref }}
+          token: ${{ secrets.FACTORY_PAT }}
+          fetch-depth: "1"
+          persist-credentials: false
+
+      - name: Fetch mirror script (content-addressed via gh api)
+        env:
+          GH_TOKEN: ${{ secrets.FACTORY_PAT }}
+        run: |
+          gh api "repos/hiredchina-com/hc-action-factory/contents/scripts/qiniu-release-mirror.mjs?ref=main" \
+            -H "Accept: application/vnd.github.raw" > qiniu-release-mirror.mjs
+          test -s qiniu-release-mirror.mjs
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # 0.1.30 实证:GitHub runner 出口到七牛 up* 上传域被 IP 级掐死(curl/undici
+      # 双传输层、三主机 fallback 链全 70s 超时;本地同代码秒过)。复用
+      # docker-acr-deploy 的 cloudflared+JP 服务器通道建 SSH -L 隧道,上传流量借道
+      # 自有服务器出口;脚本侧 QINIU_UPLOAD_CONNECT_TO_MAP 让 curl --connect-to
+      # 改 TCP 落点,TLS/SNI 仍端到端。隧道建不起来不硬失败——直连可能已恢复。
+      - name: Setup cloudflared & SSH tunnel to JP (qiniu upload relay)
+        continue-on-error: true
+        env:
+          RELAY_HOST: jp-ssh.hiredchina.com
+        run: |
+          set -euo pipefail
+          sudo curl -sL -o /usr/local/bin/cloudflared \
+            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
+          sudo chmod +x /usr/local/bin/cloudflared
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "${{ secrets.JP_DEPLOY_SSH_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "${{ secrets.JP_SERVER_HOST_KEY }}" > ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<EOF
+          Host $RELAY_HOST
+            User deployer
+            IdentityFile ~/.ssh/id_ed25519
+            IdentitiesOnly yes
+            ProxyCommand /usr/local/bin/cloudflared access ssh --hostname %h
+            ServerAliveInterval 30
+            ServerAliveCountMax 3
+          EOF
+          chmod 600 ~/.ssh/config
+          # 一条 ssh 承载三个 up 主机的本地端口转发(隧道只搬 TCP,TLS 端到端)
+          nohup ssh -N \
+            -L 127.0.0.1:18080:up-z2.qiniup.com:443 \
+            -L 127.0.0.1:18081:up-z0.qiniup.com:443 \
+            -L 127.0.0.1:18082:up.qiniup.com:443 \
+            "$RELAY_HOST" > /tmp/qiniu-tunnel.log 2>&1 &
+          # 等隧道就绪(本地端口开始监听)再往下;就绪才把映射写进后续 step 环境,
+          # 未就绪不写 = 脚本直连(隧道残留映射比没有更糟:全链 connection refused)
+          for _ in $(seq 1 30); do
+            if (echo > /dev/tcp/127.0.0.1/18080) 2>/dev/null; then
+              echo "✓ qiniu upload tunnel ready (127.0.0.1:18080-18082 via $RELAY_HOST)"
+              echo "QINIU_UPLOAD_CONNECT_TO_MAP=up-z2.qiniup.com=127.0.0.1:18080,up-z0.qiniup.com=127.0.0.1:18081,up.qiniup.com=127.0.0.1:18082" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "⚠ 隧道 30s 未就绪,退回直连(runner→七牛可能已恢复)"
+
+      - name: Mirror published tgz to Qiniu CDN
+        env:
+          QINIU_ACCESS_KEY: ${{ secrets.QINIU_ACCESS_KEY }}
+          QINIU_SECRET_KEY: ${{ secrets.QINIU_SECRET_KEY }}
+          VERSION: ${{ inputs.version }}
+          PACKAGE_DIR: ${{ inputs.package_dir }}
+          BUCKET: ${{ inputs.bucket }}
+          KEY_PREFIX: ${{ inputs.key_prefix }}
+          KEEP: ${{ inputs.keep }}
+          BASE_URL: ${{ inputs.base_url }}
+        run: |
+          set -euo pipefail
+          if [ -z "${QINIU_ACCESS_KEY:-}" ] || [ -z "${QINIU_SECRET_KEY:-}" ]; then
+            echo "✗ 工厂仓未配置 QINIU_ACCESS_KEY/QINIU_SECRET_KEY Secrets,无法回填 CDN 镜像" >&2
+            exit 1
+          fi
+          MIRROR=$(jq -nc \
+            --arg package_dir "$PACKAGE_DIR" \
+            --arg bucket "$BUCKET" \
+            --arg key_prefix "$KEY_PREFIX" \
+            --arg keep "$KEEP" \
+            --arg base_url "$BASE_URL" \
+            '{package_dir:$package_dir,bucket:$bucket,key_prefix:$key_prefix,keep:$keep,base_url:$base_url}')
+          DIR=$(jq -r '.package_dir // "packages/cli"' <<< "$MIRROR")
+          NAME=$(node -p "require('./${DIR}/package.json').name")
+          # hmh#58/0.1.17 实证:本地 pack 源码目录打出 2.4kB 残缺包(files 限定
+          # dist/ 而本 job 不构建);改从 registry 拉已发布 tgz(脚本内 24 次线性退避
+          # 5s→30s ≈11min 预算吞索引延迟——0.1.29/0.1.30 实证 12×5s 不够),镜像===用户实际装到的包
+          node qiniu-release-mirror.mjs \
+            --dir "$DIR" \
+            --pack-spec "${NAME}@${VERSION}" \
+            --version "$VERSION" \
+            --bucket "$(jq -r '.bucket // "hcweb-temp-file"' <<< "$MIRROR")" \
+            --key-prefix "$(jq -r '.key_prefix // "releases"' <<< "$MIRROR")" \
+            --keep "$(jq -r '.keep // 5' <<< "$MIRROR")" \
+            --base-url "$(jq -r '.base_url // "https://tempfile.hiredchina.com"' <<< "$MIRROR")"
