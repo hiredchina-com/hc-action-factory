@@ -90,6 +90,22 @@ jobs:
           set -euo pipefail
           fail() { echo "✗ $*" >&2; exit 1; }
 
+          # 逐行 grep 无法发现换行/回车:统一先拒绝,防止多行输入绕过正则或注入 GITHUB_OUTPUT。
+          reject_newlines() {
+            case "$2" in
+              *$'\n'*|*$'\r'*) fail "$1 不允许包含换行/回车" ;;
+            esac
+          }
+          reject_newlines repository "$INPUT_REPOSITORY"
+          reject_newlines ref "$INPUT_REF"
+          reject_newlines sha "$INPUT_SHA"
+          reject_newlines version "$INPUT_VERSION"
+          reject_newlines package_dir "$INPUT_PACKAGE_DIR"
+          reject_newlines bucket "$INPUT_BUCKET"
+          reject_newlines key_prefix "$INPUT_KEY_PREFIX"
+          reject_newlines keep "$INPUT_KEEP"
+          reject_newlines base_url "$INPUT_BASE_URL"
+
           printf '%s' "$INPUT_REPOSITORY" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$' \
             || fail "repository 必须形如 owner/name: $INPUT_REPOSITORY"
           printf '%s' "$INPUT_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$' \

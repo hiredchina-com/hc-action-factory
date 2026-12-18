@@ -203,6 +203,7 @@ function runValidate(overrides = {}) {
 
 let { result, outputs } = runValidate();
 assert.equal(result.status, 0, result.stderr);
+assert.deepEqual(Object.keys(outputs).sort(), ['ref', 'repository'], 'valid input writes only expected GITHUB_OUTPUT keys');
 assert.equal(outputs.repository, 'hiredchina-com/hunter-mate');
 assert.equal(outputs.ref, 'main');
 ({ result, outputs } = runValidate({ INPUT_SHA: 'a'.repeat(40) }));
@@ -242,11 +243,23 @@ const invalidCases = [
   [{ INPUT_REF: 'main; rm -rf /' }, /ref/],
   [{ INPUT_SHA: 'xyz' }, /sha/],
   [{ INPUT_SHA: '123456' }, /sha/],
+  [{ INPUT_REPOSITORY: 'hiredchina-com/hunter-mate\ninj=1' }, /repository/],
+  [{ INPUT_REF: 'main\ninj=1' }, /ref/],
+  [{ INPUT_REF: 'main\rinj=1' }, /ref/],
+  [{ INPUT_SHA: `${'a'.repeat(40)}\ninj=1` }, /sha/],
+  [{ INPUT_VERSION: '0.1.47\ninj=1' }, /version/],
+  [{ INPUT_PACKAGE_DIR: 'packages/cli\ninj=1' }, /package_dir/],
+  [{ INPUT_BUCKET: 'hiredchina-npm-mirror\ninj=1' }, /bucket/],
+  [{ INPUT_KEY_PREFIX: 'packages/hunter-mate-releases\ninj=1' }, /key_prefix/],
+  [{ INPUT_KEEP: '3\ninj=1' }, /keep/],
+  [{ INPUT_BASE_URL: 'https://npm.hiredchina.com\ninj=1' }, /base_url/],
+  [{ INPUT_BASE_URL: 'https://npm.hiredchina.com\rinj=1' }, /base_url/],
 ];
 for (const [overrides, pattern] of invalidCases) {
-  ({ result } = runValidate(overrides));
-  assert.notEqual(result.status, 0, `${JSON.stringify(overrides)} should fail`);
-  assert.match(result.stderr, pattern, `${JSON.stringify(overrides)} error message`);
+  const outcome = runValidate(overrides);
+  assert.notEqual(outcome.result.status, 0, `${JSON.stringify(overrides)} should fail`);
+  assert.match(outcome.result.stderr, pattern, `${JSON.stringify(overrides)} error message`);
+  assert.deepEqual(outcome.outputs, {}, `${JSON.stringify(overrides)} must not write GITHUB_OUTPUT`);
 }
 fs.rmSync(fixtureRoot, { recursive: true, force: true });
 console.log('ok - input validation accepts valid backfill inputs and rejects malformed/malicious values');
