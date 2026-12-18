@@ -154,14 +154,26 @@ assert.match(mirrorStep, /BASE_URL: \$\{\{ inputs\.base_url \}\}/);
 
 const mirrorBackfill = extractRun(workflow, 'Mirror published tgz to Qiniu CDN');
 const mirrorRelease = extractRun(release, 'npm pack + upload + prune + refresh');
-const invocationTail = (run) => {
-  const index = run.indexOf("DIR=$(jq -r '.package_dir");
-  assert(index >= 0, 'mirror step builds DIR from package_dir');
-  return run.slice(index).trimEnd();
+for (const run of [mirrorBackfill, mirrorRelease]) {
+  assert.match(run, /DIR=\$\(jq -r '\.package_dir \/\/ "packages\/cli"' <<< "\$MIRROR"\)/);
+  assert.match(run, /NAME=\$\(node -p "require\('\.\/\$\{DIR\}\/package\.json'\)\.name"\)/);
+}
+const mirrorCommand = (run) => {
+  const nodeIndex = run.indexOf('node qiniu-release-mirror.mjs');
+  assert(nodeIndex >= 0, 'mirror step invokes node qiniu-release-mirror.mjs');
+  const start = run.lastIndexOf('\n', nodeIndex) + 1;
+  const lines = [];
+  for (const raw of run.slice(start).split('\n')) {
+    lines.push(raw.trimEnd());
+    if (!raw.endsWith('\\')) break;
+  }
+  lines[0] = lines[0].replace(/^\s*if /, '');
+  lines[lines.length - 1] = lines[lines.length - 1].replace(/;\s*then$/, '');
+  return lines.join('\n');
 };
-assert.equal(invocationTail(mirrorBackfill), invocationTail(mirrorRelease), 'script invocation + parameter mapping matches pnpm-release cdn_mirror');
+assert.equal(mirrorCommand(mirrorBackfill), mirrorCommand(mirrorRelease), 'script invocation + parameter mapping matches pnpm-release cdn_mirror');
 for (const flag of ['--dir', '--pack-spec', '--version', '--bucket', '--key-prefix', '--keep', '--base-url']) {
-  assert(invocationTail(mirrorBackfill).includes(`${flag} `), `mirror invocation passes ${flag}`);
+  assert(mirrorCommand(mirrorBackfill).includes(`${flag} `), `mirror invocation passes ${flag}`);
 }
 console.log('ok - qiniu-release-mirror.mjs invocation matches pnpm-release cdn_mirror');
 
@@ -263,3 +275,82 @@ for (const [overrides, pattern] of invalidCases) {
 }
 fs.rmSync(fixtureRoot, { recursive: true, force: true });
 console.log('ok - input validation accepts valid backfill inputs and rejects malformed/malicious values');
+
+// ---------- degraded exit code 2 under bash -e ----------
+// GitHub Actions run step 默认 shell 为 bash -e:直接 `node ...; rc=$?` 会让
+// exit 2 在赋值前中止 step,降级处理不可达。用 bash -e + stub node 实跑验证。
+assert.match(
+  mirrorBackfill,
+  /if node qiniu-release-mirror\.mjs \\\n(?:.*\\\n)*.*; then\n\s*rc=0\n\s*else\n\s*rc=\$\?\n\s*fi/,
+  'Mirror step 必须用 if/else 捕获脚本退出码',
+);
+assert.equal(/^\s*node qiniu-release-mirror\.mjs/m.test(mirrorBackfill), false, '不得裸调用 node(会被 -e 提前中止)');
+assert.match(mirrorBackfill, /if \[ "\$rc" -eq 2 \]; then\s*\n\s*echo "::warning::/);
+
+const stepDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qiniu-backfill-mirror-step-'));
+try {
+  const binDir = path.join(stepDir, 'bin');
+  fs.mkdirSync(binDir);
+  const stubLog = path.join(stepDir, 'node.log');
+  const stubNode = path.join(binDir, 'node');
+  fs.writeFileSync(
+    stubNode,
+    '#!/bin/sh\n' +
+      'case "$1" in\n' +
+      '  -p) printf \'%s\\n\' "@hunter-mate/cli"; exit 0 ;;\n' +
+      'esac\n' +
+      'printf \'%s\\n\' "$*" >> "$STUB_LOG"\n' +
+      'exit "$STUB_RC"\n',
+  );
+  fs.chmodSync(stubNode, 0o755);
+  const scriptPath = path.join(stepDir, 'mirror.sh');
+  fs.writeFileSync(scriptPath, mirrorBackfill + '\n');
+
+  const baseEnv = {
+    ...process.env,
+    PATH: `${binDir}:${process.env.PATH}`,
+    QINIU_ACCESS_KEY: 'test-ak',
+    QINIU_SECRET_KEY: 'test-sk',
+    VERSION: '0.1.48',
+    PACKAGE_DIR: 'packages/cli',
+    BUCKET: 'hiredchina-npm-mirror',
+    KEY_PREFIX: 'packages/hunter-mate-releases',
+    KEEP: '3',
+    BASE_URL: 'https://npm.hiredchina.com',
+    STUB_LOG: stubLog,
+  };
+  const runStep = (stubRc, envOverrides = {}) => spawnSync('/bin/bash', ['-e', scriptPath], {
+    encoding: 'utf8',
+    env: { ...baseEnv, STUB_RC: String(stubRc), ...envOverrides },
+  });
+
+  const ok = runStep(0);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(ok.stdout.includes('::warning::'), false);
+
+  const degraded = runStep(2);
+  assert.equal(degraded.status, 0, `rc=2 应判成功: ${degraded.stderr}`);
+  assert.match(degraded.stdout, /::warning::qiniu-mirror-backfill 0\.1\.48 镜像完成但有降级项/);
+
+  const failed = runStep(1);
+  assert.equal(failed.status, 1, failed.stderr);
+  assert.equal(failed.stdout.includes('::warning::'), false);
+
+  const failedOther = runStep(7);
+  assert.equal(failedOther.status, 7, failedOther.stderr);
+
+  const calls = fs.readFileSync(stubLog, 'utf8').trim().split('\n');
+  assert.equal(calls.length, 4);
+  assert.equal(
+    calls[0],
+    'qiniu-release-mirror.mjs --dir packages/cli --pack-spec @hunter-mate/cli@0.1.48 --version 0.1.48 --bucket hiredchina-npm-mirror --key-prefix packages/hunter-mate-releases --keep 3 --base-url https://npm.hiredchina.com',
+  );
+
+  const missingSecrets = runStep(0, { QINIU_SECRET_KEY: '' });
+  assert.equal(missingSecrets.status, 1, '缺 secrets 仍应硬失败');
+  assert.match(missingSecrets.stderr, /未配置 QINIU_ACCESS_KEY\/QINIU_SECRET_KEY/);
+  assert.equal(fs.readFileSync(stubLog, 'utf8').trim().split('\n').length, 4, '缺 secrets 不得调用脚本');
+} finally {
+  fs.rmSync(stepDir, { recursive: true, force: true });
+}
+console.log('ok - Mirror step captures degraded rc=2 under bash -e (warning + exit 0), other non-zero still fails');

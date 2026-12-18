@@ -155,13 +155,18 @@ jobs:
           if [ -z "${QINIU_ACCESS_KEY:-}" ] || [ -z "${QINIU_SECRET_KEY:-}" ]; then
             echo "✗ 工厂仓未配置 QINIU keys,拒绝发布(产物见上方日志可补发)"; exit 1
           fi
-          node scripts/qiniu-cu-release.mjs \
+          # GitHub Actions run step 默认 shell 是 bash -e,不能写成 `node ...; rc=$?`
+          # (脚本退出 2 会在赋值前就被 -e 中止,降级处理永远走不到);用 if/else 捕获。
+          if node scripts/qiniu-cu-release.mjs \
             --manifest "$RUNNER_TEMP/cu-src/manifest.json" \
             --bucket hiredchina-npm-mirror \
             --key-prefix packages/cu-releases \
             --keep 3 \
-            --base-url https://npm.hiredchina.com
-          rc=$?
+            --base-url https://npm.hiredchina.com; then
+            rc=0
+          else
+            rc=$?
+          fi
           # 退出码约定同 qiniu-hmh-release:0 全绿;2 有降级;1 硬失败。
           if [ "$rc" -eq 2 ]; then
             echo "::warning::cu-release 发布成功但有降级项(见上方 ⚠ 日志)"
