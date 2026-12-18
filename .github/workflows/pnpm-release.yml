@@ -246,11 +246,13 @@ jobs:
             fi
             ANY=1
             # Registry readback is a hard release gate: a publish exit code alone is not an effect.
+            # npm 索引传播可能超过 60s(hm 0.1.47 run 50242004484 约 75s 才可见);24 次尝试、
+            # 线性退避 5s→30s ≈ 10min 预算,吃满常规传播延迟;仍失败=真问题,硬失败留痕。
             READBACK_VERSION=""
-            for attempt in $(seq 1 12); do
+            for attempt in $(seq 1 24); do
               READBACK_VERSION=$(npm view "${NAME}@${VER}" version 2>/dev/null || true)
               [ "$READBACK_VERSION" = "$VER" ] && break
-              sleep 5
+              sleep $(( attempt*5 < 30 ? attempt*5 : 30 ))
             done
             if [ "$READBACK_VERSION" != "$VER" ]; then
               echo "✗ npm registry readback did not confirm ${NAME}@${VER}" >&2
@@ -494,11 +496,13 @@ jobs:
             fi
             echo "== publishing exact artifact ${NAME}@${VERSION} =="
             npm publish "$TARBALL" --access public --registry "$REGISTRY" --tag latest
+            # npm 索引传播可能超过 60s(hm 0.1.47 run 50242004484 约 75s 才可见);24 次尝试、
+            # 线性退避 5s→30s ≈ 10min 预算,吃满常规传播延迟;仍失败=真问题,硬失败留痕。
             READBACK_VERSION=""
-            for attempt in $(seq 1 12); do
+            for attempt in $(seq 1 24); do
               READBACK_VERSION=$(npm view "${NAME}@${VERSION}" version --registry "$REGISTRY" 2>/dev/null || true)
               [ "$READBACK_VERSION" = "$VERSION" ] && break
-              sleep 5
+              sleep $(( attempt*5 < 30 ? attempt*5 : 30 ))
             done
             test "$READBACK_VERSION" = "$VERSION" || { echo "✗ npm registry readback did not confirm ${NAME}@${VERSION}" >&2; exit 1; }
           done < <(jq -c '.packages[]' "$CONTRACT")
