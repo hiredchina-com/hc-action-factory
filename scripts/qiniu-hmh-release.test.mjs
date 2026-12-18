@@ -5,6 +5,7 @@ import { createHash, createHmac } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   qiniuEtagFile,
@@ -457,4 +458,89 @@ test('hmh-release workflow:隧道 step 位于 Publish 前,secrets/映射正确,�
   assert.match(publishBlock, /node factory\/scripts\/qiniu-hmh-release\.mjs/);
   assert.match(publishBlock, /--key-prefix packages\/hmh-releases --keep 10/);
   assert.match(publishBlock, /\[\s*"\$rc"\s*-eq 2\s*\]/);
+});
+
+function workflowPath() {
+  return path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '.github', 'workflows', 'hmh-release.yml');
+}
+
+function extractPublishRunScript(wf) {
+  const markerPos = wf.indexOf('Publish → qiniu CDN');
+  assert.ok(markerPos > 0, '找不到 Publish → qiniu CDN step');
+  const after = wf.slice(markerPos);
+  const lines = after.split('\n');
+  const runLineIdx = lines.findIndex((l) => /^\s+run: \|$/.test(l));
+  assert.ok(runLineIdx >= 0, 'Publish step 缺 run: |');
+  const runIndent = lines[runLineIdx].match(/^ */)[0].length;
+  const contentIndent = runIndent + 2;
+  const out = [];
+  for (let i = runLineIdx + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.trim() === '') {
+      out.push('');
+      continue;
+    }
+    if (line.match(/^ */)[0].length < contentIndent) break;
+    out.push(line.slice(contentIndent));
+  }
+  while (out.length && out[out.length - 1] === '') out.pop();
+  return out.join('\n') + '\n';
+}
+
+test('hmh-release Publish step:bash -e 下捕获脚本退出码,rc=2 仅告警成功、rc=1 仍失败', (t) => {
+  const wf = fs.readFileSync(workflowPath(), 'utf8');
+  const script = extractPublishRunScript(wf);
+
+  // 结构锁定:必须是 if node ...; then rc=0; else rc=$?; fi,不能是裸调用后 rc=$?
+  assert.match(script, /if node factory\/scripts\/qiniu-hmh-release\.mjs "\$\{ARGS\[@\]\}"; then\s*\n\s*rc=0\s*\n\s*else\s*\n\s*rc=\$\?\s*\n\s*fi/);
+  assert.equal(/^\s*node factory\/scripts\/qiniu-hmh-release\.mjs/m.test(script), false, '不得裸调用 node(会被 -e 提前中止)');
+
+  // 实际用 bash -e(模拟 GitHub Actions 默认 shell)+ stub node 运行 step 脚本
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hmh-publish-step-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const binDir = path.join(dir, 'bin');
+  fs.mkdirSync(binDir);
+  const stubLog = path.join(dir, 'node.log');
+  fs.writeFileSync(
+    path.join(binDir, 'node'),
+    `#!/bin/sh\necho "$*" >> "$STUB_LOG"\nexit "$STUB_RC"\n`,
+  );
+  fs.chmodSync(path.join(binDir, 'node'), 0o755);
+  const scriptPath = path.join(dir, 'publish.sh');
+  fs.writeFileSync(scriptPath, script);
+
+  const runStep = (stubRc) => spawnSync('/bin/bash', ['-e', scriptPath], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      PATH: `${binDir}:${process.env.PATH}`,
+      QINIU_ACCESS_KEY: 'test-ak',
+      QINIU_SECRET_KEY: 'test-sk',
+      VERSION: '1.3.0',
+      NOTES: 'notes',
+      TARBALL: '/tmp/hmh-1.3.0.tar.gz',
+      SHA256: 'a'.repeat(64),
+      STUB_RC: String(stubRc),
+      STUB_LOG: stubLog,
+    },
+  });
+
+  const ok = runStep(0);
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.equal(ok.stdout.includes('::warning::'), false);
+
+  const degraded = runStep(2);
+  assert.equal(degraded.status, 0, `rc=2 应判成功: ${degraded.stderr}`);
+  assert.match(degraded.stdout, /::warning::hmh release 1\.3\.0 发布成功但有降级项/);
+
+  const failed = runStep(1);
+  assert.equal(failed.status, 1, failed.stderr);
+  assert.equal(failed.stdout.includes('::warning::'), false);
+
+  const failedOther = runStep(7);
+  assert.equal(failedOther.status, 7, failedOther.stderr);
+
+  const calls = fs.readFileSync(stubLog, 'utf8').trim().split('\n');
+  assert.equal(calls.length, 4);
+  assert.match(calls[0], /^factory\/scripts\/qiniu-hmh-release\.mjs --version 1\.3\.0 /);
 });
