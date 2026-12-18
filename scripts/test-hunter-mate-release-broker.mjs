@@ -96,6 +96,12 @@ assert(publishJob.includes('registry integrity 与 Build tarball 不一致'), 'D
 assert(publishJob.includes('NPM_TOKEN'), 'Only Publish may receive the npm secret');
 assert(router.includes('scripts/hunter-mate-release-contract.mjs'), 'router injects the server-owned contract');
 assert(router.includes('deliberately ignored'), 'router documents caller contract rejection');
+const uploadName = buildJob.match(/uses: actions\/upload-artifact@v4[\s\S]*?\n          name: (.+)\n/)?.[1];
+const outputName = buildJob.match(/\n      artifact_name: (.+)\n/)?.[1];
+assert(uploadName, 'Build+QA upload step declares an artifact name');
+assert.equal(outputName, uploadName, 'artifact_name output must equal the uploaded artifact name');
+assert(!buildJob.includes('steps.upload.outputs.artifact-name'), 'upload-artifact@v4 has no artifact-name output');
+assert(publishJob.includes('name: ${{ needs.hunter-mate-build-qa.outputs.artifact_name }}'), 'Publish downloads the named immutable artifact');
 console.log('ok - workflow credential split and fixed publish argv');
 
 assert.equal(renderContract(), `${JSON.stringify(HUNTER_MATE_RELEASE_CONTRACT, null, 2)}\n`);

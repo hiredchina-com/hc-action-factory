@@ -297,7 +297,7 @@ jobs:
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
-      artifact_name: ${{ steps.upload.outputs.artifact-name }}
+      artifact_name: hunter-mate-release-${{ inputs.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Checkout factory contract
         uses: actions/checkout@v4
