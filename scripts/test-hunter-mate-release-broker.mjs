@@ -104,6 +104,25 @@ assert(!buildJob.includes('steps.upload.outputs.artifact-name'), 'upload-artifac
 assert(publishJob.includes('name: ${{ needs.hunter-mate-build-qa.outputs.artifact_name }}'), 'Publish downloads the named immutable artifact');
 console.log('ok - workflow credential split and fixed publish argv');
 
+function assertReadbackBudget(label, script) {
+  const loops = [...script.matchAll(/for attempt in \$\(seq 1 (\d+)\); do/g)];
+  assert(loops.length >= 1, `${label} has a registry readback loop`);
+  for (const [, count] of loops) {
+    assert(Number(count) >= 24, `${label} readback attempts must be >= 24 (got ${count})`);
+  }
+  assert.match(script, /sleep \$\(\( attempt\*5 < 30 \? attempt\*5 : 30 \)\)/, `${label} readback uses linear backoff 5s->30s`);
+  assert(!/sleep 5(\s|$)/.test(script), `${label} readback no longer uses fixed 5s sleeps`);
+  assert(!/seq 1 12\b/.test(script), `${label} readback no longer stops at 12 attempts`);
+  assert.match(script, /npm registry readback did not confirm/, `${label} readback remains a hard release gate`);
+}
+
+assert(publishJob.includes('npm view "${NAME}@${VERSION}" version --registry "$REGISTRY"'), 'Publish still reads back the exact version from the pinned registry');
+assertReadbackBudget('hunter-mate-publish', publishJob);
+const perPackagePublish = workflowStep(workflow, 'Publish (per-package, skip existing)');
+assert(perPackagePublish.includes('npm view "${NAME}@${VER}" version'), 'Per-package publish still reads back the exact version');
+assertReadbackBudget('publish (per-package)', perPackagePublish);
+console.log('ok - registry readback budget is 24+ attempts with 5s->30s linear backoff');
+
 assert.equal(renderContract(), `${JSON.stringify(HUNTER_MATE_RELEASE_CONTRACT, null, 2)}\n`);
 assert.deepEqual(HUNTER_MATE_RELEASE_CONTRACT.packages, [
   'packages/sync-entities', 'packages/shared', 'packages/cli',
