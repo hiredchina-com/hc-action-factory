@@ -15,7 +15,12 @@
 //      - 回退(--pack-spec 省略):npm pack <package_dir> 本地打包(仅当目录
 //        已构建时安全)
 //   2. 上传到 <bucket>:<key_prefix>/<tgz>(curl 传输层;runner 直连被 IP 级封禁时
-//      可经 QINIU_UPLOAD_CONNECT_TO_MAP 走 SSH -L 隧道 relay——见 CONNECT_TO_MAP)
+//      可经 QINIU_UPLOAD_CONNECT_TO_MAP 走 SSH -L 隧道 relay——见 CONNECT_TO_MAP)。
+//      curl 失败/超时不再直接判失败:先查七牛 stat(QBox 签名)核对目标 key 的
+//      fsize 与 qiniu etag 是否与本地文件一致,stat 无权限/不可达时回落公开
+//      CDN 整包读回比对 sha256;核对确认已落盘即视为上传成功(0.1.47 实证:
+//      12×70s 超时但 tgz 实际已在 CDN,误报失败导致 nativeDeps/latest.json/
+//      刷新全被跳过)。核对未落盘/不符才继续下一次轮转,计划耗尽仍 throw。
 //   3. 镜像原生依赖(FID-116):发布包 dependencies/optionalDependencies 里的包
 //      及一层内带 install 脚本的原生传递依赖,npm tarball 传到 <key_prefix>/native/,
 //      登记进 latest.json.nativeDeps,供国内安装路径零 registry 下载
@@ -49,11 +54,12 @@
 //   - upload token = ak:urlsafeBase64(HMAC-SHA1(sk, urlsafeB64(policy))):urlsafeB64(policy)
 //   - QBox 管理接口 = Authorization: QBox ak:urlsafeB64(HMAC-SHA1(sk, signingStr))
 //     signingStr = "{METHOD} {pathAndQuery}\nHost: {host}\n[Content-Type: {ct}\n]\n"
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // ---------- args ----------
 function arg(name, dflt) {
@@ -88,33 +94,35 @@ const CONNECT_TO_MAP = Object.fromEntries(
     .map((pair) => pair.split('=').map((s) => s.trim()))
     .filter(([h, t]) => h && t),
 );
-const connectToArgs = (host) =>
-  CONNECT_TO_MAP[host] ? ['--connect-to', `${host}:443:${CONNECT_TO_MAP[host]}`] : [];
+const connectToArgsFor = (host, map) =>
+  map[host] ? ['--connect-to', `${host}:443:${map[host]}`] : [];
 
 const AK = process.env.QINIU_ACCESS_KEY || '';
 const SK = process.env.QINIU_SECRET_KEY || '';
-if (!AK || !SK) { console.error('✗ QINIU_ACCESS_KEY/QINIU_SECRET_KEY 未设置'); process.exit(1); }
-if (!VERSION) { console.error('✗ --version 必填'); process.exit(1); }
 
 // ---------- qiniu signing ----------
 const b64u = (buf) => Buffer.from(buf).toString('base64').replace(/\//g, '_').replace(/\+/g, '-');
-const hmac = (data) => createHmac('sha1', SK).update(data).digest();
+const hmacWith = (sk, data) => createHmac('sha1', sk).update(data).digest();
 
 /** QBox 管理接口签名;headers 为实际随请求发送的头(键名小写) */
-function qboxSign(method, pathAndQuery, host, headers = {}, body = '') {
+function qboxSignWith(ak, sk, method, pathAndQuery, host, headers = {}, body = '') {
   let s = `${method.toUpperCase()} ${pathAndQuery}\nHost: ${host}\n`;
   const ct = headers['content-type'];
   if (ct) s += `Content-Type: ${ct}\n`;
   s += '\n';
   if (body && ct) s += body;
-  return `QBox ${AK}:${b64u(hmac(s))}`;
+  return `QBox ${ak}:${b64u(hmacWith(sk, s))}`;
+}
+
+function qboxSign(method, pathAndQuery, host, headers = {}, body = '') {
+  return qboxSignWith(AK, SK, method, pathAndQuery, host, headers, body);
 }
 
 /** 表单上传 token(insertOnly=0 允许同版本重传覆盖) */
-function uploadToken(key) {
-  const policy = JSON.stringify({ scope: `${BUCKET}:${key}`, deadline: Math.floor(Date.now() / 1000) + 3600, insertOnly: 0 });
+function uploadTokenWith(ak, sk, bucket, key) {
+  const policy = JSON.stringify({ scope: `${bucket}:${key}`, deadline: Math.floor(Date.now() / 1000) + 3600, insertOnly: 0 });
   const encoded = b64u(policy);
-  return `${AK}:${b64u(hmac(encoded))}:${encoded}`;
+  return `${ak}:${b64u(hmacWith(sk, encoded))}:${encoded}`;
 }
 
 /** fetch 全局超时:连接挂起无 reject,withRetry 救不了——0.1.18 镜像 job 实证
@@ -138,38 +146,308 @@ async function withRetry(label, fn, attempts = 5) {
   throw last;
 }
 
-async function uploadFile(key, filePath) {
+// ---------- 上传落盘核对(0.1.47 实证:curl 超时≠对象未落盘) ----------
+// 七牛 stat 返回的 hash = 七牛 ETag(qetag):≤4MB = urlsafeB64(0x16 || sha1(content));
+// >4MB = urlsafeB64(0x96 || sha1(concat(sha1(4MB block_i))))。算法经 qiniu/qetag
+// 官方参考实现交叉验证(见 qiniu-release-mirror.test.mjs 向量)。
+const ETAG_BLOCK_SIZE = 4 * 1024 * 1024;
+export function qiniuEtagFile(filePath) {
+  const size = fs.statSync(filePath).size;
+  const blockCount = Math.ceil(size / ETAG_BLOCK_SIZE);
+  const fd = fs.openSync(filePath, 'r');
+  const buf = Buffer.alloc(1024 * 1024);
+  try {
+    if (blockCount <= 1) {
+      const h = createHash('sha1');
+      for (;;) {
+        const n = fs.readSync(fd, buf, 0, buf.length, null);
+        if (n === 0) break;
+        h.update(buf.subarray(0, n));
+      }
+      return b64u(Buffer.concat([Buffer.from([0x16]), h.digest()]));
+    }
+    const outer = createHash('sha1');
+    for (let i = 0; i < blockCount; i++) {
+      const blockHash = createHash('sha1');
+      let remaining = Math.min(ETAG_BLOCK_SIZE, size - i * ETAG_BLOCK_SIZE);
+      while (remaining > 0) {
+        const n = fs.readSync(fd, buf, 0, Math.min(buf.length, remaining), null);
+        if (n === 0) break;
+        blockHash.update(buf.subarray(0, n));
+        remaining -= n;
+      }
+      outer.update(blockHash.digest());
+    }
+    return b64u(Buffer.concat([Buffer.from([0x96]), outer.digest()]));
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function sha256File(filePath) {
+  const h = createHash('sha256');
+  const fd = fs.openSync(filePath, 'r');
+  const buf = Buffer.alloc(1024 * 1024);
+  try {
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      h.update(buf.subarray(0, n));
+    }
+    return h.digest('hex');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+const normHash = (h) => String(h || '').trim().replace(/=+$/, '');
+const STAT_TIMEOUT_MS = 10_000;
+const READBACK_TIMEOUT_MS = 30_000;
+
+const UPLOAD_MIN_TIMEOUT_SEC = 70;
+const UPLOAD_MAX_TIMEOUT_SEC = 180;
+
+/** 单次 curl 上传超时:下限 70s 保持原节奏;按 32KB/s 最慢可接受吞吐估算(5MB≈165s),
+ *  上限 180s 防单次押注过久。12 次轮转最坏 ~36min,仍远低于 job 6h 硬超时;且落盘
+ *  确认在首次超时后就会命中,不会跑满预算。 */
+export function uploadTimeoutSec(fileSize) {
+  const size = Number(fileSize) || 0;
+  return Math.min(UPLOAD_MAX_TIMEOUT_SEC, Math.max(UPLOAD_MIN_TIMEOUT_SEC, Math.ceil(size / (32 * 1024))));
+}
+
+export function buildUploadPlan(uploadHosts, connectToMap = {}) {
+  const plan = [];
+  for (const host of uploadHosts) {
+    for (let i = 0; i < 2; i++) plan.push({ host, via: 'direct' });
+    if (connectToMap[host]) for (let i = 0; i < 2; i++) plan.push({ host, via: 'tunnel' });
+  }
+  return plan;
+}
+
+/**
+ * 七牛 stat 核对对象是否已落盘且内容一致。
+ * 返回 { confirmed, unavailable, reason, ... }:unavailable=true 表示无权威结论
+ * (401/403/5xx/网络/响应异常),调用方可回落 CDN 读回;fsize/hash 不符或 404/612
+ * 是明确的"未落盘/不符",unavailable=false。
+ */
+export async function verifyObjectLanded({
+  bucket, key, fileSize, etag, ak, sk,
+  statBaseUrl = 'https://rs.qiniu.com',
+  timeoutMs = STAT_TIMEOUT_MS,
+  fetchImpl = fetch,
+}) {
+  let base;
+  let host;
+  try {
+    const u = new URL(statBaseUrl);
+    host = u.host;
+    base = u.href.replace(/\/+$/, '');
+  } catch (err) {
+    return { confirmed: false, unavailable: true, reason: `stat 地址非法: ${err.message}` };
+  }
+  const entry = b64u(Buffer.from(`${bucket}:${key}`, 'utf8'));
+  const pathAndQuery = `/stat/${entry}`;
+  const auth = qboxSignWith(ak, sk, 'GET', pathAndQuery, host);
+  let res;
+  try {
+    res = await fetchImpl(`${base}${pathAndQuery}`, {
+      headers: { Authorization: auth },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (err) {
+    return { confirmed: false, unavailable: true, reason: `stat 请求失败: ${err.message}` };
+  }
+  let text;
+  try {
+    text = await res.text();
+  } catch (err) {
+    return { confirmed: false, unavailable: true, reason: `stat 读取响应失败: ${err.message}` };
+  }
+  const snippet = text.trim().slice(0, 200);
+  if (!res.ok) {
+    if (res.status === 404 || res.status === 612) {
+      return { confirmed: false, unavailable: false, reason: `stat HTTP ${res.status}(对象不存在)${snippet ? ` ${snippet}` : ''}` };
+    }
+    return { confirmed: false, unavailable: true, reason: `stat HTTP ${res.status}${snippet ? ` ${snippet}` : ''}` };
+  }
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return { confirmed: false, unavailable: true, reason: `stat 响应非 JSON: ${snippet}` };
+  }
+  if (typeof data.fsize !== 'number' || typeof data.hash !== 'string' || !data.hash) {
+    return { confirmed: false, unavailable: true, reason: `stat 响应缺 fsize/hash: ${snippet}` };
+  }
+  if (data.fsize !== fileSize) {
+    return { confirmed: false, unavailable: false, reason: `stat fsize 不符(远端 ${data.fsize} ≠ 本地 ${fileSize})` };
+  }
+  if (normHash(data.hash) !== normHash(etag)) {
+    return { confirmed: false, unavailable: false, reason: `stat hash 不符(远端 ${data.hash} ≠ 本地 ${etag})` };
+  }
+  return { confirmed: true, unavailable: false, method: 'stat', fsize: data.fsize, hash: data.hash, reason: 'stat fsize+hash 一致' };
+}
+
+/**
+ * stat 无权限/不可达时的兜底:HTTPS 从公开 CDN 读回整包,核对大小 + sha256。
+ * 只由 confirmUploadLanded 在 stat 无权威结论时调用,避免把权限/网络错误当成功。
+ */
+export async function verifyViaCdn({
+  key, filePath, fileSize, baseUrl,
+  timeoutMs = READBACK_TIMEOUT_MS,
+  fetchImpl = fetch,
+}) {
+  if (!baseUrl) {
+    return { confirmed: false, unavailable: true, reason: '未配置 base-url,跳过 CDN 读回' };
+  }
+  const url = `${String(baseUrl).replace(/\/+$/, '')}/${key}?t=${Date.now()}`;
+  let res;
+  try {
+    res = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs) });
+  } catch (err) {
+    return { confirmed: false, unavailable: true, reason: `CDN 读回请求失败: ${err.message}` };
+  }
+  if (!res.ok) {
+    try { await res.body?.cancel?.(); } catch { /* 忽略取消流错误 */ }
+    return { confirmed: false, unavailable: true, reason: `CDN 读回 HTTP ${res.status}` };
+  }
+  let localHash;
+  try {
+    localHash = sha256File(filePath);
+  } catch (err) {
+    return { confirmed: false, unavailable: true, reason: `本地 sha256 失败: ${err.message}` };
+  }
+  const h = createHash('sha256');
+  let bytes = 0;
+  try {
+    if (res.body) {
+      for await (const chunk of res.body) {
+        h.update(chunk);
+        bytes += chunk.length;
+      }
+    } else {
+      const buf = Buffer.from(await res.arrayBuffer());
+      h.update(buf);
+      bytes += buf.length;
+    }
+  } catch (err) {
+    return { confirmed: false, unavailable: true, reason: `CDN 读回中断: ${err.message}` };
+  }
+  if (bytes !== fileSize) {
+    return { confirmed: false, unavailable: false, reason: `CDN 读回大小不符(远端 ${bytes} ≠ 本地 ${fileSize})` };
+  }
+  if (h.digest('hex') !== localHash) {
+    return { confirmed: false, unavailable: false, reason: 'CDN 读回 sha256 不符' };
+  }
+  return { confirmed: true, unavailable: false, method: 'cdn-sha256', fsize: bytes, reason: `CDN 读回 ${bytes}B sha256 一致` };
+}
+
+/** stat 优先;仅在 stat 无权威结论(权限/网络/5xx)时回落 CDN 整包读回。 */
+export async function confirmUploadLanded({
+  bucket, key, filePath, fileSize, etag, ak, sk,
+  statBaseUrl = 'https://rs.qiniu.com',
+  baseUrl = '',
+  statTimeoutMs = STAT_TIMEOUT_MS,
+  readbackTimeoutMs = READBACK_TIMEOUT_MS,
+  fetchImpl = fetch,
+}) {
+  const stat = await verifyObjectLanded({ bucket, key, fileSize, etag, ak, sk, statBaseUrl, timeoutMs: statTimeoutMs, fetchImpl });
+  if (stat.confirmed) return stat;
+  if (!stat.unavailable) return stat;
+  if (!baseUrl) return stat;
+  const cdn = await verifyViaCdn({ key, filePath, fileSize, baseUrl, timeoutMs: readbackTimeoutMs, fetchImpl });
+  if (cdn.confirmed) return cdn;
+  return { confirmed: false, unavailable: cdn.unavailable, reason: `${stat.reason}; ${cdn.reason}` };
+}
+
+function defaultCurlUpload({ host, via, key, filePath, maxTimeSec, connectToArgs: tunnelArgs, token }) {
+  const out = execFileSync('curl', [
+    '-fsS', '--max-time', String(maxTimeSec), '-X', 'POST', `https://${host}`,
+    ...(via === 'tunnel' ? tunnelArgs : []),
+    '-F', `token=${token}`,
+    '-F', `key=${key}`,
+    '-F', `file=@${filePath}`,
+  ], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: (maxTimeSec + 20) * 1000 }).trim();
+  return JSON.parse(out);
+}
+
+export async function uploadFile(key, filePath, opts = {}) {
   // 传输层实验(0.1.18 实证):undici fetch 上传被 runner→qiniu 全域掐死(3 域×多轮
   // 全 60s 超时,本地同代码秒过)——不能排除 WAF 按 TLS/HTTP 指纹封云 ASN。curl 是
   // 完全不同的 TCP/TLS 栈:curl 通=指纹封锁实锤且已绕过;curl 也挂=IP 级封禁坐实。
   // 0.1.30 补:封禁是间歇性的(net-probe 实证同一 runner 解封时全端点秒开,封禁
   // 窗口 ≥40min),且 SSH 隧道 relay(jp-ssh 出口)与直连同期同死——故每主机按
-  // 「直连 2 次 → 隧道 2 次(有映射才排)」轮转,吃满抖动窗口内的解封沿口;
-  // 12 次 × 70s ≈ 14min 预算后仍全灭才算真失败。
+  // 「直连 2 次 → 隧道 2 次(有映射才排)」轮转,吃满抖动窗口内的解封沿口。
+  // 0.1.47 补:curl 70s 超时但对象实际已落盘(CDN 200/sha512 一致),把超时一律
+  // 当失败会跳过 nativeDeps/latest.json/刷新;故每次失败先 stat/CDN 读回核对
+  // 已落盘即判成功,核对未落盘/不符才继续下一次轮转,全部计划耗尽仍 throw。
   // token 仅存活 1h 且 runner 为临空单租户 VM,argv 短暂可见可接受。
-  const plan = [];
-  for (const host of UPLOAD_HOSTS) {
-    for (let i = 0; i < 2; i++) plan.push({ host, via: 'direct' });
-    if (CONNECT_TO_MAP[host]) for (let i = 0; i < 2; i++) plan.push({ host, via: 'tunnel' });
-  }
+  const bucket = opts.bucket ?? BUCKET;
+  const ak = opts.ak ?? AK;
+  const sk = opts.sk ?? SK;
+  const uploadHosts = opts.uploadHosts ?? UPLOAD_HOSTS;
+  const connectToMap = opts.connectToMap ?? CONNECT_TO_MAP;
+  const statBaseUrl = opts.statBaseUrl ?? 'https://rs.qiniu.com';
+  const baseUrl = opts.baseUrl ?? BASE_URL;
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const log = opts.log ?? console.log;
+  const execUpload = opts.execUpload ?? defaultCurlUpload;
+  const plan = opts.plan ?? buildUploadPlan(uploadHosts, connectToMap);
+  const localSize = fs.statSync(filePath).size;
+  const maxTimeSec = opts.maxTimeSec ?? uploadTimeoutSec(localSize);
+  const confirmLanded = opts.confirmLanded ?? ((info) => confirmUploadLanded({
+    ...info,
+    bucket,
+    key,
+    filePath,
+    ak,
+    sk,
+    statBaseUrl,
+    baseUrl,
+    statTimeoutMs: opts.statTimeoutMs,
+    readbackTimeoutMs: opts.readbackTimeoutMs,
+    fetchImpl,
+  }));
+  let localMeta = null;
+  const meta = () => {
+    if (!localMeta) localMeta = { fileSize: fs.statSync(filePath).size, etag: qiniuEtagFile(filePath) };
+    return localMeta;
+  };
   let last = null;
   for (const { host, via } of plan) {
+    const token = uploadTokenWith(ak, sk, bucket, key);
     try {
-      const out = execFileSync('curl', [
-        '-fsS', '--max-time', '70', '-X', 'POST', `https://${host}`,
-        ...(via === 'tunnel' ? connectToArgs(host) : []),
-        '-F', `token=${uploadToken(key)}`,
-        '-F', `key=${key}`,
-        '-F', `file=@${filePath}`,
-      ], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 90_000 }).trim();
-      return JSON.parse(out);
+      const out = await execUpload({
+        host,
+        via,
+        key,
+        filePath,
+        maxTimeSec,
+        connectToArgs: via === 'tunnel' ? connectToArgsFor(host, connectToMap) : [],
+        token,
+      });
+      return typeof out === 'string' ? JSON.parse(out) : out;
     } catch (err) {
       last = err;
       const stderr = String(err.stderr || '').trim().split('\n').pop();
-      console.log(`⚠ upload ${key}@${host}(${via}) 失败: ${stderr || err.message}`);
+      const detail = stderr || err.message;
+      log(`⚠ upload ${key}@${host}(${via}) 失败: ${detail}`);
+      let check;
+      try {
+        check = await confirmLanded(meta());
+      } catch (e) {
+        check = { confirmed: false, reason: `核对异常: ${e.message}` };
+      }
+      if (check.confirmed) {
+        const timeoutLike = err.status === 28 || err.code === 'ETIMEDOUT' || err.signal === 'SIGTERM' || /timed out|ETIMEDOUT/i.test(detail);
+        const how = check.method === 'cdn-sha256' ? 'CDN 读回 sha256 确认已落盘' : 'stat 确认已落盘';
+        log(`✓ upload ${key}: ${timeoutLike ? 'curl 超时' : 'curl 失败'}(${detail})但 ${how}(${check.reason})`);
+        return { key, hash: check.hash || null, confirmedBy: check.method || 'stat', confirmedAfterFailure: true };
+      }
+      log(`⚠ upload ${key} 未确认落盘,继续下一次: ${check.reason}`);
     }
   }
-  throw last;
+  throw last || new Error(`upload ${key}: 无可用上传计划`);
 }
 
 async function listTgz() {
@@ -316,90 +594,105 @@ async function mirrorNativeDeps(pkgDir, tmp) {
 }
 
 // ---------- main ----------
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qiniu-mirror-'));
-const degraded = []; // 降级项描述,末尾统一 ::warning:: + exit 2
-try {
-  // 1) 主包 tgz:优先 registry 拉已发布件(==用户实际装到的包);无 --pack-spec
-  //    时回退本地 npm pack(仅当该目录已构建才安全)
-  let out;
-  if (PACK_SPEC) {
-    // registry 索引传播预算:0.1.29/0.1.30 连续实证 npm 写完元数据到 pack 可拉
-    // 超过 60s(12×5s 全耗尽),镜像缺失 latest.json 不刷新。线性退避 5s 起步 30s 封顶,
-    // 24 次 ≈ 11min 预算,吃满常规传播延迟;仍失败=真问题,硬失败留痕。
-    const ATTEMPTS = 24;
-    let lastErr = null;
-    for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
-      try {
-        out = execFileSync('npm', ['pack', PACK_SPEC, '--pack-destination', tmp],
-          { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 180_000 })
-          .trim().split('\n').pop().trim();
-        break;
-      } catch (err) {
-        lastErr = err;
-        const stderr = String(err.stderr || '').trim().split('\n').pop();
-        console.log(`registry pack ${PACK_SPEC} 第 ${attempt}/${ATTEMPTS} 次未就绪: ${stderr || err.message}`);
-        await new Promise((r) => setTimeout(r, Math.min(5000 * attempt, 30_000)));
-      }
-    }
-    if (!out) throw new Error(`npm pack ${PACK_SPEC} 失败(registry 索引延迟超 11min 预算或发布未成功)`);
-  } else {
-    out = execFileSync('npm', ['pack', '--pack-destination', tmp], { cwd: PKG_DIR, encoding: 'utf-8', timeout: 180_000 }).trim().split('\n').pop().trim();
-  }
-  const tgzPath = path.join(tmp, out);
-  if (!fs.existsSync(tgzPath)) throw new Error(`npm pack 产物不存在: ${tgzPath}`);
-  if (fs.statSync(tgzPath).size < 10 * 1024) throw new Error(`主包 tgz 异常小(${fs.statSync(tgzPath).size}B,疑似源码未构建的残缺包)——拒绝上 CDN`);
-  const key = `${KEY_PREFIX}/${out}`;
-  console.log(`== pack: ${out} (${(fs.statSync(tgzPath).size / 1024 / 1024).toFixed(1)} MB${PACK_SPEC ? ` ← registry ${PACK_SPEC}` : ' ← local'})`);
-
-  // 2) 上传 tgz
-  await uploadFile(key, tgzPath);
-  console.log(`✓ uploaded ${BUCKET}:${key}`);
-
-  // 2.5) 原生依赖镜像(FID-116;任一失败降级告警,主包镜像不受影响)
-  const { nativeDeps, urls: nativeUrls } = await mirrorNativeDeps(PKG_DIR, tmp);
-
-  // 3) latest.json(tgz 上传成功后才写,避免指向不存在的包)
-  const manifest = { version: VERSION, tgz: out, publishedAt: new Date().toISOString() };
-  if (Object.keys(nativeDeps).length) manifest.nativeDeps = nativeDeps;
-  const manifestPath = path.join(tmp, 'latest.json');
-  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
-  await uploadFile(`${KEY_PREFIX}/latest.json`, manifestPath);
-  console.log(`✓ uploaded ${BUCKET}:${KEY_PREFIX}/latest.json = ${JSON.stringify(manifest)}`);
-
-  // 4) 清理:semver 降序,保留最近 KEEP 个(管理接口对该 AK/SK 无权限是已知限制
-  //    (FID-102,401 BadToken),降级告警;清理靠 keep 上限容忍)
+function isMainModule() {
+  if (!process.argv[1]) return false;
   try {
-    const all = await listTgz();
-    all.sort((a, b) => b.ver.localeCompare(a.ver, undefined, { numeric: true }));
-    const stale = all.slice(KEEP);
-    for (const it of stale) {
-      await deleteKey(it.key);
-      console.log(`✓ pruned ${it.key} (keep=${KEEP})`);
-    }
-    if (!stale.length) console.log(`✓ 无需清理(现存 ${all.length} ≤ keep=${KEEP})`);
-  } catch (err) {
-    console.warn(`⚠ 清理跳过(${err.message})`);
-    degraded.push(`旧版本清理未执行(${err.message})`);
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
   }
-
-  // 5) CDN 刷新(latest.json 覆盖必须刷,否则边缘节点还是旧清单;失败打告警显红)
-  try {
-    const r = await cdnRefresh([`${BASE_URL}/${key}`, `${BASE_URL}/${KEY_PREFIX}/latest.json`, ...nativeUrls]);
-    console.log(`✓ CDN refreshed (requestId=${r.requestId || '?'} surplusDay=${r.surplusDay ?? '?'})`);
-  } catch (err) {
-    console.warn(`⚠ CDN 刷新失败(可能读到旧 latest.json,${err.message})`);
-    degraded.push(`CDN 边缘缓存刷新失败(${err.message})`);
-  }
-  console.log(`✓ mirror done: ${BASE_URL}/${KEY_PREFIX}/latest.json`);
-
-  if (degraded.length) {
-    for (const d of degraded) console.log(`::warning::[qiniu-mirror] ${d}`);
-    console.error(`✗ mirror 降级完成:${degraded.length} 项(见上方 ⚠)`);
-    process.exit(2);
-  }
-} catch (err) {
-  console.error(`✗ ${err.message}`);
-  process.exit(1);
-} finally {
-  fs.rmSync(tmp, { recursive: true, force: true });
 }
+
+async function main() {
+  if (!AK || !SK) { console.error('✗ QINIU_ACCESS_KEY/QINIU_SECRET_KEY 未设置'); process.exit(1); }
+  if (!VERSION) { console.error('✗ --version 必填'); process.exit(1); }
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'qiniu-mirror-'));
+  const degraded = []; // 降级项描述,末尾统一 ::warning:: + exit 2
+  try {
+    // 1) 主包 tgz:优先 registry 拉已发布件(==用户实际装到的包);无 --pack-spec
+    //    时回退本地 npm pack(仅当该目录已构建才安全)
+    let out;
+    if (PACK_SPEC) {
+      // registry 索引传播预算:0.1.29/0.1.30 连续实证 npm 写完元数据到 pack 可拉
+      // 超过 60s(12×5s 全耗尽),镜像缺失 latest.json 不刷新。线性退避 5s 起步 30s 封顶,
+      // 24 次 ≈ 11min 预算,吃满常规传播延迟;仍失败=真问题,硬失败留痕。
+      const ATTEMPTS = 24;
+      let lastErr = null;
+      for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
+        try {
+          out = execFileSync('npm', ['pack', PACK_SPEC, '--pack-destination', tmp],
+            { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 180_000 })
+            .trim().split('\n').pop().trim();
+          break;
+        } catch (err) {
+          lastErr = err;
+          const stderr = String(err.stderr || '').trim().split('\n').pop();
+          console.log(`registry pack ${PACK_SPEC} 第 ${attempt}/${ATTEMPTS} 次未就绪: ${stderr || err.message}`);
+          await new Promise((r) => setTimeout(r, Math.min(5000 * attempt, 30_000)));
+        }
+      }
+      if (!out) throw new Error(`npm pack ${PACK_SPEC} 失败(registry 索引延迟超 11min 预算或发布未成功)`);
+    } else {
+      out = execFileSync('npm', ['pack', '--pack-destination', tmp], { cwd: PKG_DIR, encoding: 'utf-8', timeout: 180_000 }).trim().split('\n').pop().trim();
+    }
+    const tgzPath = path.join(tmp, out);
+    if (!fs.existsSync(tgzPath)) throw new Error(`npm pack 产物不存在: ${tgzPath}`);
+    if (fs.statSync(tgzPath).size < 10 * 1024) throw new Error(`主包 tgz 异常小(${fs.statSync(tgzPath).size}B,疑似源码未构建的残缺包)——拒绝上 CDN`);
+    const key = `${KEY_PREFIX}/${out}`;
+    console.log(`== pack: ${out} (${(fs.statSync(tgzPath).size / 1024 / 1024).toFixed(1)} MB${PACK_SPEC ? ` ← registry ${PACK_SPEC}` : ' ← local'})`);
+
+    // 2) 上传 tgz
+    await uploadFile(key, tgzPath);
+    console.log(`✓ uploaded ${BUCKET}:${key}`);
+
+    // 2.5) 原生依赖镜像(FID-116;任一失败降级告警,主包镜像不受影响)
+    const { nativeDeps, urls: nativeUrls } = await mirrorNativeDeps(PKG_DIR, tmp);
+
+    // 3) latest.json(tgz 上传成功后才写,避免指向不存在的包)
+    const manifest = { version: VERSION, tgz: out, publishedAt: new Date().toISOString() };
+    if (Object.keys(nativeDeps).length) manifest.nativeDeps = nativeDeps;
+    const manifestPath = path.join(tmp, 'latest.json');
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+    await uploadFile(`${KEY_PREFIX}/latest.json`, manifestPath);
+    console.log(`✓ uploaded ${BUCKET}:${KEY_PREFIX}/latest.json = ${JSON.stringify(manifest)}`);
+
+    // 4) 清理:semver 降序,保留最近 KEEP 个(管理接口对该 AK/SK 无权限是已知限制
+    //    (FID-102,401 BadToken),降级告警;清理靠 keep 上限容忍)
+    try {
+      const all = await listTgz();
+      all.sort((a, b) => b.ver.localeCompare(a.ver, undefined, { numeric: true }));
+      const stale = all.slice(KEEP);
+      for (const it of stale) {
+        await deleteKey(it.key);
+        console.log(`✓ pruned ${it.key} (keep=${KEEP})`);
+      }
+      if (!stale.length) console.log(`✓ 无需清理(现存 ${all.length} ≤ keep=${KEEP})`);
+    } catch (err) {
+      console.warn(`⚠ 清理跳过(${err.message})`);
+      degraded.push(`旧版本清理未执行(${err.message})`);
+    }
+
+    // 5) CDN 刷新(latest.json 覆盖必须刷,否则边缘节点还是旧清单;失败打告警显红)
+    try {
+      const r = await cdnRefresh([`${BASE_URL}/${key}`, `${BASE_URL}/${KEY_PREFIX}/latest.json`, ...nativeUrls]);
+      console.log(`✓ CDN refreshed (requestId=${r.requestId || '?'} surplusDay=${r.surplusDay ?? '?'})`);
+    } catch (err) {
+      console.warn(`⚠ CDN 刷新失败(可能读到旧 latest.json,${err.message})`);
+      degraded.push(`CDN 边缘缓存刷新失败(${err.message})`);
+    }
+    console.log(`✓ mirror done: ${BASE_URL}/${KEY_PREFIX}/latest.json`);
+
+    if (degraded.length) {
+      for (const d of degraded) console.log(`::warning::[qiniu-mirror] ${d}`);
+      console.error(`✗ mirror 降级完成:${degraded.length} 项(见上方 ⚠)`);
+      process.exit(2);
+    }
+  } catch (err) {
+    console.error(`✗ ${err.message}`);
+    process.exit(1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+}
+
+if (isMainModule()) await main();
