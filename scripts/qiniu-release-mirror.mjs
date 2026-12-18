@@ -205,14 +205,16 @@ const STAT_TIMEOUT_MS = 10_000;
 const READBACK_TIMEOUT_MS = 30_000;
 
 const UPLOAD_MIN_TIMEOUT_SEC = 70;
-const UPLOAD_MAX_TIMEOUT_SEC = 180;
+const UPLOAD_MAX_TIMEOUT_SEC = 900;
+const UPLOAD_MIN_RATE_BYTES_PER_SEC = 16 * 1024;
 
-/** 单次 curl 上传超时:下限 70s 保持原节奏;按 32KB/s 最慢可接受吞吐估算(5MB≈165s),
- *  上限 180s 防单次押注过久。12 次轮转最坏 ~36min,仍远低于 job 6h 硬超时;且落盘
- *  确认在首次超时后就会命中,不会跑满预算。 */
+/** 单次 curl 上传超时:下限 70s 保持原节奏;按 16KB/s 保守吞吐估算(hm 主包
+ *  5.1MB ≈60s、pdfjs-dist 10.3MB >180s 才落盘),上限 900s 防单次押注过久
+ *  (原 180s 上限下 10MB+ 大包每次必超时);execFileSync 兜底 +20s 同步。
+ *  落盘确认在首次超时后就会命中,不会跑满预算。 */
 export function uploadTimeoutSec(fileSize) {
   const size = Number(fileSize) || 0;
-  return Math.min(UPLOAD_MAX_TIMEOUT_SEC, Math.max(UPLOAD_MIN_TIMEOUT_SEC, Math.ceil(size / (32 * 1024))));
+  return Math.min(UPLOAD_MAX_TIMEOUT_SEC, Math.max(UPLOAD_MIN_TIMEOUT_SEC, Math.ceil(size / UPLOAD_MIN_RATE_BYTES_PER_SEC)));
 }
 
 export function buildUploadPlan(uploadHosts, connectToMap = {}) {

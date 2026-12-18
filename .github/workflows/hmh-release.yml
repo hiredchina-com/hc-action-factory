@@ -101,12 +101,30 @@ jobs:
             ServerAliveCountMax 3
           EOF
           chmod 600 ~/.ssh/config
-          # 一条 ssh 承载三个 up 主机的本地端口转发(隧道只搬 TCP,TLS 端到端)
-          nohup ssh -N \
-            -L 127.0.0.1:18080:up-z2.qiniup.com:443 \
-            -L 127.0.0.1:18081:up-z0.qiniup.com:443 \
-            -L 127.0.0.1:18082:up.qiniup.com:443 \
-            "$RELAY_HOST" > /tmp/qiniu-tunnel.log 2>&1 &
+          # 一条 ssh 承载三个 up 主机的本地端口转发(隧道只搬 TCP,TLS 端到端)。
+          # 隧道会因 relay/网络抖动断开(hmh 1.3.0 run 50259646782 实证:08:45:45 建起、
+          # 约 08:53:58 断,18080-18082 connection refused),故用后台守护循环在 ssh
+          # 退出后自动重建(ExitOnForwardFailure/ConnectTimeout/ServerAlive 约 90s 内
+          # 判死),持续到 job 结束。
+          cat > /tmp/qiniu-tunnel.sh <<'EOF'
+          #!/bin/bash
+          while true; do
+            ssh -N \
+              -o ExitOnForwardFailure=yes \
+              -o ConnectTimeout=10 \
+              -o ServerAliveInterval=30 \
+              -o ServerAliveCountMax=3 \
+              -L 127.0.0.1:18080:up-z2.qiniup.com:443 \
+              -L 127.0.0.1:18081:up-z0.qiniup.com:443 \
+              -L 127.0.0.1:18082:up.qiniup.com:443 \
+              "$RELAY_HOST" >> /tmp/qiniu-tunnel.log 2>&1
+            rc=$?
+            echo "$(date -u +%FT%TZ) ⚠ qiniu tunnel exited rc=$rc, restarting in 2s" >> /tmp/qiniu-tunnel.log
+            sleep 2
+          done
+          EOF
+          chmod +x /tmp/qiniu-tunnel.sh
+          nohup /tmp/qiniu-tunnel.sh >/dev/null 2>&1 </dev/null &
           # 等隧道就绪(本地端口开始监听)再往下;就绪才把映射写进后续 step 环境,
           # 未就绪不写 = 脚本直连(隧道残留映射比没有更糟:全链 connection refused)
           for _ in $(seq 1 30); do
