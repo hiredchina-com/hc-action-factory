@@ -149,6 +149,8 @@ const preflightScript = workflowStep(publishJob, preflightStep);
 assert(!/npm publish/.test(preflightScript), 'integrity preflight is dry-run only (no publish)');
 assert.match(preflightScript, /dist\.integrity/, 'preflight compares existing registry dist.integrity');
 assert.match(preflightScript, /registry integrity 与 Build tarball 不一致/, 'preflight fails closed on digest mismatch');
+assert.match(preflightScript, /npm \(error\|ERR!\) code E404/, 'preflight only treats explicit E404 as unpublished');
+assert.match(preflightScript, /非 E404\),拒绝继续/, 'preflight fails closed on network/registry errors');
 
 const preflightMockNpm = `#!${process.execPath}
 const fs=require('node:fs');
@@ -157,15 +159,24 @@ fs.appendFileSync(process.env.NPM_LOG, JSON.stringify(args)+'\\n');
 if(args[0]!=='view'){ process.stderr.write('unexpected npm '+args[0]+'\\n'); process.exit(9); }
 const state=JSON.parse(fs.readFileSync(process.env.NPM_STATE,'utf8'));
 const rec=state[args[1]];
-const field=args[2];
-if(!rec||!rec.exists) process.exit(1);
-if(field==='dist.integrity'){
-  if(rec.integrity===null) process.exit(1);
-  if(rec.integrity===undefined) process.exit(0);
-  process.stdout.write(rec.integrity+'\\n'); process.exit(0);
+const fields=args.slice(2, args.indexOf('--json'));
+if(JSON.stringify(fields)!==JSON.stringify(['version','dist.integrity'])){
+  process.stderr.write('unexpected npm view fields '+JSON.stringify(fields)+'\\n'); process.exit(9);
 }
-if(field==='version'){ process.stdout.write((rec.version||'9.9.9')+'\\n'); process.exit(0); }
-process.exit(1);
+if(rec && rec.error){
+  process.stderr.write('npm error code '+rec.error+'\\nnpm error network request failed\\n');
+  process.exit(1);
+}
+if(!rec||!rec.exists){
+  process.stderr.write('npm error code E404\\nnpm error 404 Not Found - GET '+args[1]+'\\n');
+  process.exit(1);
+}
+const out={};
+if(rec.version!==undefined) out.version=rec.version;
+if(rec.integrity!==undefined && rec.integrity!==null) out['dist.integrity']=rec.integrity;
+else if(rec.version!==undefined) out.version=rec.version;
+process.stdout.write(JSON.stringify(out)+'\\n');
+process.exit(0);
 `;
 function makePreflightFixture() {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-preflight-'));
@@ -218,33 +229,43 @@ function runPreflight(fx, state) {
   const fx = makePreflightFixture();
   const [pkgA, pkgB] = fx.packages;
   try {
-    let res = runPreflight(fx, { [`${pkgA.name}@9.9.9`]: { exists: true, integrity: pkgA.integrity } });
+    let res = runPreflight(fx, { [`${pkgA.name}@9.9.9`]: { exists: true, version: '9.9.9', integrity: pkgA.integrity } });
     assert.equal(res.status, 0, res.stderr);
     assert.match(res.stdout, /existing=1 \(checks=2\)/);
     let calls = fs.readFileSync(fx.logPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
     assert(calls.every((args) => args[0] === 'view'), 'preflight must not publish');
 
     res = runPreflight(fx, {
-      [`${pkgA.name}@9.9.9`]: { exists: true, integrity: pkgA.integrity },
-      [`${pkgB.name}@9.9.9`]: { exists: true, integrity: 'sha512-mismatch' },
+      [`${pkgA.name}@9.9.9`]: { exists: true, version: '9.9.9', integrity: pkgA.integrity },
+      [`${pkgB.name}@9.9.9`]: { exists: true, version: '9.9.9', integrity: 'sha512-mismatch' },
     });
     assert.notEqual(res.status, 0, 'existing version with different integrity must fail preflight');
     assert.match(res.stderr, /preflight: hunter-mate@9\.9\.9 已存在但 registry integrity 与 Build tarball 不一致/);
     calls = fs.readFileSync(fx.logPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
     assert(calls.every((args) => args[0] === 'view'), 'preflight failure happens before any npm publish');
 
-    res = runPreflight(fx, { [`${pkgA.name}@9.9.9`]: { exists: true } });
+    res = runPreflight(fx, { [`${pkgA.name}@9.9.9`]: { exists: true, version: '9.9.9' } });
     assert.notEqual(res.status, 0, 'existing version with unreadable integrity must fail preflight');
     assert.match(res.stderr, /preflight: @hunter-mate\/sync-entities@9\.9\.9 已存在但无法读取 dist\.integrity,拒绝继续/);
 
     res = runPreflight(fx, {});
     assert.equal(res.status, 0, res.stderr);
     assert.match(res.stdout, /existing=0 \(checks=2\)/);
+
+    // review P2-1: npm view 网络/registry 错误不能被当作「尚未发布」放行
+    for (const code of ['EAI_AGAIN', 'ETIMEDOUT', 'ECONNREFUSED', 'E500']) {
+      res = runPreflight(fx, { [`${pkgA.name}@9.9.9`]: { exists: true, error: code } });
+      assert.notEqual(res.status, 0, `npm view ${code} must fail closed in preflight`);
+      assert.match(res.stderr, /preflight: npm view @hunter-mate\/sync-entities@9\.9\.9 失败\(网络\/registry 错误,非 E404\),拒绝继续/);
+      assert.match(res.stderr, new RegExp(`npm error code ${code}`));
+      calls = fs.readFileSync(fx.logPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+      assert(calls.every((args) => args[0] === 'view'), 'network-error preflight failure happens before any npm publish');
+    }
   } finally {
     fs.rmSync(fx.work, { recursive: true, force: true });
   }
 }
-console.log('ok - integrity preflight dry-runs all packages before publish and fails closed on mismatch/unreadable');
+console.log('ok - integrity preflight dry-runs all packages before publish; E404 is unpublished, mismatch/unreadable/network error fail closed');
 
 // runbook(release-runbook/SKILL.md)记录「npm 可见延迟可达 75s+」;12-18 run 50242004484
 // 的 12×5s=60s 预算正是因此超时。回读预算下限必须 ≥ runbook 延迟且严格大于 60s。

@@ -487,6 +487,8 @@ jobs:
       # release-gate F2②:发布前 dry-run 预检「已存在版本 vs registry integrity」。
       # 此前校验在逐包 publish 循环里,第二个包不一致时第一个包可能已发布;
       # 这里在暴露 NPM_TOKEN 之前一次比对所有包,任何不一致/无法读取即整批中止。
+      # review P2-1:只有 npm 明确返回 E404(版本/包未发布)才放行「尚未发布」;
+      # 网络/registry 错误(ENOTFOUND/ETIMEDOUT/5xx 等)不能被当作未发布,一律 fail-closed。
       - name: Preflight existing npm versions (integrity dry-run)
         env:
           REGISTRY: https://registry.npmjs.org/
@@ -501,21 +503,37 @@ jobs:
             VERSION=$(jq -r '.version' <<< "$entry")
             TARBALL="$ARTIFACT_DIR/$(jq -r '.filename' <<< "$entry")"
             test -s "$TARBALL"
-            EXISTING_INTEGRITY=$(npm view "${NAME}@${VERSION}" dist.integrity --registry "$REGISTRY" 2>/dev/null || true)
-            if [ -n "$EXISTING_INTEGRITY" ]; then
-              LOCAL_INTEGRITY="sha512-$(openssl dgst -sha512 -binary "$TARBALL" | openssl base64 -A)"
-              if [ "$EXISTING_INTEGRITY" != "$LOCAL_INTEGRITY" ]; then
-                echo "✗ preflight: ${NAME}@${VERSION} 已存在但 registry integrity 与 Build tarball 不一致" >&2
-                exit 1
+            ERR_FILE=$(mktemp)
+            NPM_VIEW_JSON=$(npm view "${NAME}@${VERSION}" version dist.integrity --json --registry "$REGISTRY" 2>"$ERR_FILE") && VIEW_RC=0 || VIEW_RC=$?
+            if [ "$VIEW_RC" -ne 0 ]; then
+              if grep -Eq 'npm (error|ERR!) code E404' "$ERR_FILE"; then
+                echo "✓ preflight: ${NAME}@${VERSION} 尚未发布(E404 dry-run,无副作用)"
+                rm -f "$ERR_FILE"
+                continue
               fi
-              echo "✓ preflight: ${NAME}@${VERSION} 已存在且 integrity 一致(publish 将跳过)"
-              EXISTING=$((EXISTING+1))
-            elif npm view "${NAME}@${VERSION}" version --registry "$REGISTRY" >/dev/null 2>&1; then
+              echo "✗ preflight: npm view ${NAME}@${VERSION} 失败(网络/registry 错误,非 E404),拒绝继续" >&2
+              head -20 "$ERR_FILE" >&2 || true
+              rm -f "$ERR_FILE"
+              exit 1
+            fi
+            rm -f "$ERR_FILE"
+            NPM_VERSION=$(jq -r '.version // empty' <<< "$NPM_VIEW_JSON" 2>/dev/null || true)
+            EXISTING_INTEGRITY=$(jq -r '."dist.integrity" // empty' <<< "$NPM_VIEW_JSON" 2>/dev/null || true)
+            if [ -z "$NPM_VERSION" ]; then
+              echo "✗ preflight: npm view ${NAME}@${VERSION} 输出缺 version,拒绝继续" >&2
+              exit 1
+            fi
+            if [ -z "$EXISTING_INTEGRITY" ]; then
               echo "✗ preflight: ${NAME}@${VERSION} 已存在但无法读取 dist.integrity,拒绝继续" >&2
               exit 1
-            else
-              echo "✓ preflight: ${NAME}@${VERSION} 尚未发布(dry-run,无副作用)"
             fi
+            LOCAL_INTEGRITY="sha512-$(openssl dgst -sha512 -binary "$TARBALL" | openssl base64 -A)"
+            if [ "$EXISTING_INTEGRITY" != "$LOCAL_INTEGRITY" ]; then
+              echo "✗ preflight: ${NAME}@${VERSION} 已存在但 registry integrity 与 Build tarball 不一致" >&2
+              exit 1
+            fi
+            echo "✓ preflight: ${NAME}@${VERSION} 已存在且 integrity 一致(publish 将跳过)"
+            EXISTING=$((EXISTING+1))
           done < <(jq -c '.packages[]' "$CONTRACT")
           echo "✓ preflight passed: existing=$EXISTING (checks=$(jq '.packages | length' "$CONTRACT"))"
 
