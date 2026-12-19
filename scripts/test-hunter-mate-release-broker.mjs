@@ -102,8 +102,175 @@ assert(uploadName, 'Build+QA upload step declares an artifact name');
 assert.equal(outputName, uploadName, 'artifact_name output must equal the uploaded artifact name');
 assert(!buildJob.includes('steps.upload.outputs.artifact-name'), 'upload-artifact@v4 has no artifact-name output');
 assert(publishJob.includes('name: ${{ needs.hunter-mate-build-qa.outputs.artifact_name }}'), 'Publish downloads the named immutable artifact');
+assert.match(outputName, /^hunter-mate-release-\$\{\{ inputs\.sha \}\}-\$\{\{ github\.run_id \}\}-\$\{\{ github\.run_attempt \}\}$/, 'artifact_name output is a deterministic expression, never derived from a step output');
 console.log('ok - workflow credential split and fixed publish argv');
 
+// release-gate F2①: 下载前断言 artifact_name 非空且等于 upload name(运行期守护 + 静态契约)
+const assertNameStep = 'Assert immutable artifact name';
+const assertNamePos = publishJob.indexOf(`- name: ${assertNameStep}`);
+const downloadPos = publishJob.indexOf('- name: Download immutable QA artifact');
+assert(assertNamePos >= 0 && downloadPos > assertNamePos, 'artifact name guard runs before download-artifact');
+const assertNameBlock = publishJob.slice(assertNamePos, publishJob.indexOf('\n      - name: ', assertNamePos + 1));
+assert.match(assertNameBlock, /ARTIFACT_NAME: \$\{\{ needs\.hunter-mate-build-qa\.outputs\.artifact_name \}\}/, 'guard reads the job output');
+assert.equal(
+  assertNameBlock.match(/EXPECTED_ARTIFACT_NAME: (.+)\n/)?.[1],
+  uploadName,
+  'guard expectation equals the upload step name expression',
+);
+const assertNameScript = workflowStep(publishJob, assertNameStep);
+const runNameGuard = (artifactName) => spawnSync('/bin/bash', ['-euo', 'pipefail', '-c', assertNameScript], {
+  encoding: 'utf8',
+  env: {
+    ...process.env,
+    ARTIFACT_NAME: artifactName,
+    EXPECTED_ARTIFACT_NAME: `hunter-mate-release-${sourceSha}-${runId}-${runAttempt}`,
+  },
+  timeout: 30_000,
+});
+const expectedArtifactName = `hunter-mate-release-${sourceSha}-${runId}-${runAttempt}`;
+const nameOk = runNameGuard(expectedArtifactName);
+assert.equal(nameOk.status, 0, nameOk.stderr);
+const nameEmpty = runNameGuard('');
+assert.notEqual(nameEmpty.status, 0, 'empty artifact_name must fail closed');
+assert.match(nameEmpty.stderr, /artifact_name 为空/);
+const nameMismatch = runNameGuard('hunter-mate-release-wrong');
+assert.notEqual(nameMismatch.status, 0, 'artifact_name differing from upload name must fail closed');
+assert.match(nameMismatch.stderr, /≠ 上传 name/);
+console.log('ok - publish asserts artifact_name is non-empty and equals the uploaded artifact name');
+
+// release-gate F2②: 已存在 npm 版本 integrity 预检(dry-run)必须在任何 publish / 凭证之前
+const preflightStep = 'Preflight existing npm versions (integrity dry-run)';
+const preflightPos = publishJob.indexOf(`- name: ${preflightStep}`);
+const publishStepPos = publishJob.indexOf('- name: Publish exact tarballs and read back registry');
+assert(preflightPos >= 0 && publishStepPos > preflightPos, 'integrity preflight runs before the publish step');
+const preflightBlock = publishJob.slice(preflightPos, publishJob.indexOf('\n      - name: ', preflightPos + 1));
+assert(!/NPM_TOKEN|NODE_AUTH_TOKEN/.test(preflightBlock), 'preflight runs before npm publish credentials are exposed');
+const preflightScript = workflowStep(publishJob, preflightStep);
+assert(!/npm publish/.test(preflightScript), 'integrity preflight is dry-run only (no publish)');
+assert.match(preflightScript, /dist\.integrity/, 'preflight compares existing registry dist.integrity');
+assert.match(preflightScript, /registry integrity 与 Build tarball 不一致/, 'preflight fails closed on digest mismatch');
+assert.match(preflightScript, /npm \(error\|ERR!\) code E404/, 'preflight only treats explicit E404 as unpublished');
+assert.match(preflightScript, /非 E404\),拒绝继续/, 'preflight fails closed on network/registry errors');
+
+const preflightMockNpm = `#!${process.execPath}
+const fs=require('node:fs');
+const args=process.argv.slice(2);
+fs.appendFileSync(process.env.NPM_LOG, JSON.stringify(args)+'\\n');
+if(args[0]!=='view'){ process.stderr.write('unexpected npm '+args[0]+'\\n'); process.exit(9); }
+const state=JSON.parse(fs.readFileSync(process.env.NPM_STATE,'utf8'));
+const rec=state[args[1]];
+const fields=args.slice(2, args.indexOf('--json'));
+if(JSON.stringify(fields)!==JSON.stringify(['version','dist.integrity'])){
+  process.stderr.write('unexpected npm view fields '+JSON.stringify(fields)+'\\n'); process.exit(9);
+}
+if(rec && rec.error){
+  process.stderr.write('npm error code '+rec.error+'\\nnpm error network request failed\\n');
+  process.exit(1);
+}
+if(!rec||!rec.exists){
+  process.stderr.write('npm error code E404\\nnpm error 404 Not Found - GET '+args[1]+'\\n');
+  process.exit(1);
+}
+const out={};
+if(rec.version!==undefined) out.version=rec.version;
+if(rec.integrity!==undefined && rec.integrity!==null) out['dist.integrity']=rec.integrity;
+else if(rec.version!==undefined) out.version=rec.version;
+process.stdout.write(JSON.stringify(out)+'\\n');
+process.exit(0);
+`;
+function makePreflightFixture() {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'hm-preflight-'));
+  const artifactDir = path.join(work, 'hunter-mate-download');
+  const binDir = path.join(work, 'bin');
+  fs.mkdirSync(artifactDir, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.writeFileSync(path.join(binDir, 'npm'), preflightMockNpm, { mode: 0o755 });
+  const packages = [
+    { name: '@hunter-mate/sync-entities', filename: 'sync-entities-9.9.9.tgz', content: 'preflight package A bytes' },
+    { name: 'hunter-mate', filename: 'hunter-mate-9.9.9.tgz', content: 'preflight package B bytes' },
+  ].map(({ name, filename, content }) => {
+    const file = path.join(artifactDir, filename);
+    fs.writeFileSync(file, content);
+    const bytes = fs.readFileSync(file);
+    return {
+      dir: 'packages/x', name, version: '9.9.9', filename,
+      sha256: createHash('sha256').update(bytes).digest('hex'),
+      bytes: bytes.length,
+      integrity: `sha512-${createHash('sha512').update(bytes).digest('base64')}`,
+    };
+  });
+  const metadata = {
+    schema: 'harness.release-broker/v1', repository, sourceSha, runId, runAttempt,
+    contractSha256: sha256(path.join(ROOT, 'scripts/hunter-mate-release-contract.mjs')),
+    qaEvidence: { filename: 'evidence.json', sha256: 'e'.repeat(64) },
+    packages: packages.map(({ integrity, ...rest }) => rest),
+  };
+  fs.writeFileSync(path.join(artifactDir, 'metadata.json'), JSON.stringify(metadata));
+  return { work, binDir, packages, statePath: path.join(work, 'npm-state.json'), logPath: path.join(work, 'npm.log') };
+}
+function runPreflight(fx, state) {
+  fs.writeFileSync(fx.statePath, JSON.stringify(state));
+  fs.writeFileSync(fx.logPath, '');
+  return spawnSync('/bin/bash', ['-euo', 'pipefail', '-c', preflightScript], {
+    cwd: fx.work,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      PATH: `${fx.binDir}${path.delimiter}${process.env.PATH}`,
+      REGISTRY: 'https://registry.npmjs.org/',
+      RUNNER_TEMP: fx.work,
+      NPM_STATE: fx.statePath,
+      NPM_LOG: fx.logPath,
+    },
+    timeout: 30_000,
+  });
+}
+{
+  const fx = makePreflightFixture();
+  const [pkgA, pkgB] = fx.packages;
+  try {
+    let res = runPreflight(fx, { [`${pkgA.name}@9.9.9`]: { exists: true, version: '9.9.9', integrity: pkgA.integrity } });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /existing=1 \(checks=2\)/);
+    let calls = fs.readFileSync(fx.logPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert(calls.every((args) => args[0] === 'view'), 'preflight must not publish');
+
+    res = runPreflight(fx, {
+      [`${pkgA.name}@9.9.9`]: { exists: true, version: '9.9.9', integrity: pkgA.integrity },
+      [`${pkgB.name}@9.9.9`]: { exists: true, version: '9.9.9', integrity: 'sha512-mismatch' },
+    });
+    assert.notEqual(res.status, 0, 'existing version with different integrity must fail preflight');
+    assert.match(res.stderr, /preflight: hunter-mate@9\.9\.9 已存在但 registry integrity 与 Build tarball 不一致/);
+    calls = fs.readFileSync(fx.logPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert(calls.every((args) => args[0] === 'view'), 'preflight failure happens before any npm publish');
+
+    res = runPreflight(fx, { [`${pkgA.name}@9.9.9`]: { exists: true, version: '9.9.9' } });
+    assert.notEqual(res.status, 0, 'existing version with unreadable integrity must fail preflight');
+    assert.match(res.stderr, /preflight: @hunter-mate\/sync-entities@9\.9\.9 已存在但无法读取 dist\.integrity,拒绝继续/);
+
+    res = runPreflight(fx, {});
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /existing=0 \(checks=2\)/);
+
+    // review P2-1: npm view 网络/registry 错误不能被当作「尚未发布」放行
+    for (const code of ['EAI_AGAIN', 'ETIMEDOUT', 'ECONNREFUSED', 'E500']) {
+      res = runPreflight(fx, { [`${pkgA.name}@9.9.9`]: { exists: true, error: code } });
+      assert.notEqual(res.status, 0, `npm view ${code} must fail closed in preflight`);
+      assert.match(res.stderr, /preflight: npm view @hunter-mate\/sync-entities@9\.9\.9 失败\(网络\/registry 错误,非 E404\),拒绝继续/);
+      assert.match(res.stderr, new RegExp(`npm error code ${code}`));
+      calls = fs.readFileSync(fx.logPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+      assert(calls.every((args) => args[0] === 'view'), 'network-error preflight failure happens before any npm publish');
+    }
+  } finally {
+    fs.rmSync(fx.work, { recursive: true, force: true });
+  }
+}
+console.log('ok - integrity preflight dry-runs all packages before publish; E404 is unpublished, mismatch/unreadable/network error fail closed');
+
+// runbook(release-runbook/SKILL.md)记录「npm 可见延迟可达 75s+」;12-18 run 50242004484
+// 的 12×5s=60s 预算正是因此超时。回读预算下限必须 ≥ runbook 延迟且严格大于 60s。
+const RUNBOOK_NPM_VISIBILITY_DELAY_SEC = 75;
+const LEGACY_READBACK_BUDGET_SEC = 12 * 5;
 function assertReadbackBudget(label, script) {
   const loops = [...script.matchAll(/for attempt in \$\(seq 1 (\d+)\); do/g)];
   assert(loops.length >= 1, `${label} has a registry readback loop`);
@@ -114,6 +281,15 @@ function assertReadbackBudget(label, script) {
   assert(!/sleep 5(\s|$)/.test(script), `${label} readback no longer uses fixed 5s sleeps`);
   assert(!/seq 1 12\b/.test(script), `${label} readback no longer stops at 12 attempts`);
   assert.match(script, /npm registry readback did not confirm/, `${label} readback remains a hard release gate`);
+  assert.match(script, /75s/, `${label} readback comment records the measured 75s visibility delay`);
+  const [count] = loops[0].slice(1);
+  let budgetSec = 0;
+  for (let attempt = 1; attempt <= Number(count); attempt++) {
+    budgetSec += Math.min(attempt * 5, 30);
+  }
+  assert.equal(budgetSec, 645, `${label} readback budget stays 645s for 24 attempts`);
+  assert(budgetSec >= RUNBOOK_NPM_VISIBILITY_DELAY_SEC, `${label} readback budget ${budgetSec}s must cover runbook npm visibility delay >= ${RUNBOOK_NPM_VISIBILITY_DELAY_SEC}s`);
+  assert(budgetSec > LEGACY_READBACK_BUDGET_SEC, `${label} readback budget must exceed the 12x5s=60s legacy budget that timed out`);
 }
 
 assert(publishJob.includes('npm view "${NAME}@${VERSION}" version --registry "$REGISTRY"'), 'Publish still reads back the exact version from the pinned registry');

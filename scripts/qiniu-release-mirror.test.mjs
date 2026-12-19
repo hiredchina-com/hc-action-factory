@@ -10,6 +10,7 @@ import {
   uploadTimeoutSec,
   buildUploadPlan,
   uploadFile,
+  confirmUploadLanded,
 } from './qiniu-release-mirror.mjs';
 
 const AK = 'test-ak';
@@ -417,4 +418,69 @@ test('上传成功判据不依赖本地 sha256 误算:独立内容哈希与本�
     qiniuEtagFile(file),
     b64u(Buffer.concat([Buffer.from([0x16]), createHash('sha1').update(data).digest()])),
   );
+});
+
+test('confirmUploadLanded:stat 确认一致即成功,不再请求 CDN', async (t) => {
+  const data = Buffer.from('stat confirms landed');
+  const file = writeTmp(t, data);
+  const fx = await startFixture(t, {
+    onStat: (req, res) => jsonStat(res, 200, { fsize: data.length, hash: qiniuEtagFile(file) }),
+    cdn: { [`/${KEY}`]: Buffer.from('should-not-be-fetched') },
+  });
+  const res = await confirmUploadLanded({
+    bucket: BUCKET, key: KEY, filePath: file, fileSize: data.length, etag: qiniuEtagFile(file),
+    ak: AK, sk: SK, statBaseUrl: fx.origin, baseUrl: fx.origin,
+  });
+  assert.equal(res.confirmed, true);
+  assert.equal(res.method, 'stat');
+  assert.equal(fx.requests.cdn.length, 0);
+});
+
+test('confirmUploadLanded:stat 明确 404 未落盘时不回落 CDN(即使 CDN 可读)', async (t) => {
+  const data = Buffer.from('stat says absent');
+  const file = writeTmp(t, data);
+  const fx = await startFixture(t, {
+    onStat: (req, res) => jsonStat(res, 404, { error: 'no such file or directory' }),
+    cdn: { [`/${KEY}`]: data },
+  });
+  const res = await confirmUploadLanded({
+    bucket: BUCKET, key: KEY, filePath: file, fileSize: data.length, etag: qiniuEtagFile(file),
+    ak: AK, sk: SK, statBaseUrl: fx.origin, baseUrl: fx.origin,
+  });
+  assert.equal(res.confirmed, false);
+  assert.equal(res.unavailable, false);
+  assert.match(res.reason, /stat HTTP 404/);
+  assert.equal(fx.requests.cdn.length, 0, 'definitive stat 404 must not fall back to CDN readback');
+});
+
+test('confirmUploadLanded:stat 401 无权威结论时回落 CDN sha256 读回', async (t) => {
+  const data = Buffer.from('stat unavailable cdn confirms');
+  const file = writeTmp(t, data);
+  const fx = await startFixture(t, {
+    onStat: (req, res) => jsonStat(res, 401, { error: 'bad token' }),
+    cdn: { [`/${KEY}`]: data },
+  });
+  const res = await confirmUploadLanded({
+    bucket: BUCKET, key: KEY, filePath: file, fileSize: data.length, etag: qiniuEtagFile(file),
+    ak: AK, sk: SK, statBaseUrl: fx.origin, baseUrl: fx.origin,
+  });
+  assert.equal(res.confirmed, true);
+  assert.equal(res.method, 'cdn-sha256');
+  assert.equal(fx.requests.cdn.length, 1);
+});
+
+test('confirmUploadLanded:stat 401 且 CDN 读回失败 → 不确认落盘', async (t) => {
+  const data = Buffer.from('stat and cdn both unavailable');
+  const file = writeTmp(t, data);
+  const fx = await startFixture(t, {
+    onStat: (req, res) => jsonStat(res, 401, { error: 'bad token' }),
+  });
+  const res = await confirmUploadLanded({
+    bucket: BUCKET, key: KEY, filePath: file, fileSize: data.length, etag: qiniuEtagFile(file),
+    ak: AK, sk: SK, statBaseUrl: fx.origin, baseUrl: fx.origin,
+  });
+  assert.equal(res.confirmed, false);
+  assert.equal(res.unavailable, true);
+  assert.match(res.reason, /stat HTTP 401/);
+  assert.match(res.reason, /CDN 读回 HTTP 404/);
 });
