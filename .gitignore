@@ -1,2 +1,3 @@
 .cache/
 .env.local
+node_modules/

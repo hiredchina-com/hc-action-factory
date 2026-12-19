@@ -1,0 +1,14 @@
+{
+  "name": "hc-action-factory",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Internal CI infrastructure for hiredchina-com",
+  "type": "module",
+  "scripts": {
+    "ci:workflows": "node scripts/check-workflow-syntax.mjs",
+    "ci:scripts": "node scripts/run-script-tests.mjs"
+  },
+  "devDependencies": {
+    "js-yaml": "5.6.1"
+  }
+}
