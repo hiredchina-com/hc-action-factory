@@ -16,11 +16,14 @@
 //     latest.yml / latest-mac.yml(electron-updater 清单,根目录)
 //   ⑤调 qiniu-desktop-release.mjs 一把梭(顺序铁律在其内部:主包→载体→清单→latest.json)
 //   ⑥效应端读回(hard-rule 32):CDN latest.json + dev-ops API 双版本一致 +
+//     5 个更新 feed(latest.json/latest.yml/latest-mac.yml/appcast-arm64/x64)版本、
+//     清单 url/size/sha512、appcast EdDSA + 普通 GET(无 ?ts=)边缘缓存校验 +
 //     二进制读回校验(优先首 4MB Range 逐字节;CDN 冷资源忽略 Range 返回 200
 //     整包时先用 Content-MD5 做整包比对,再退整包 sha256,见
 //     local-desktop-publish-integrity.mjs)
 //   ⑦幂等早退(2026-12-05 hmd 0.3.38 事故):CDN latest.json 版本已等于/新于本
-//     run 版本时直接标记 handled,不再下载/上传;watch 重试不再重烧 ~3GB
+//     run 版本、资产 HEAD 一致且 5 个 feed 版本均为本版本时直接标记 handled,
+//     不再下载/上传;watch 重试不再重烧 ~3GB
 //
 // 用法:
 //   node scripts/local-desktop-publish.mjs --run <run-id> [--notes "…"] [--dry-run]
@@ -38,6 +41,8 @@ import { sh } from './local-desktop-publish-command.mjs';
 import { createGithubJson } from './local-desktop-publish-github.mjs';
 import { hashFile, verifyRemoteBinary, remoteObjectSize } from './local-desktop-publish-integrity.mjs';
 import { decideIdempotentExit } from './local-desktop-publish-idempotency.mjs';
+import { classifyRunJobs } from './local-desktop-publish-watch.mjs';
+import { checkFeedVersions, verifyReleaseFeeds } from './local-desktop-publish-readback.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const FACTORY_ROOT = path.resolve(SCRIPT_DIR, '..');
@@ -76,6 +81,9 @@ function loadKeys() {
 
 function log(msg) { console.log(`[hmd-local-publish] ${msg}`); }
 function die(msg) { console.error(`✗ [hmd-local-publish] ${msg}`); process.exit(1); }
+function cdnFetchText(url) {
+  return sh('curl', ['-fsS', '--max-time', '30', url]);
+}
 const CHILD_TIMEOUT_MS = 60 * 1000;
 let cachedGithubToken = null;
 function githubToken(trace = 'gh auth token bootstrap') {
@@ -304,9 +312,12 @@ function fetchCdnLatest({ attempts = 3 } = {}) {
   return null;
 }
 
-// 早退前的最小效应端证据:清单里每个资产在 CDN 上都存在且大小与清单一致。
-// 若大小不符(半同步/错包),不能早退,继续走完整发布(重传修复)。
-function verifyPublishedAssets(latest) {
+// 早退前的最小效应端证据:清单里每个资产在 CDN 上都存在且大小与清单一致,
+// 且 5 个更新 feed(cache-buster GET)版本都是目标版本。
+// 任一不符(半同步/错包/根目录清单停在旧版)→ 不能早退,继续走完整发布(重传修复)。
+// 2026-12-18 hmd 0.3.39 事故:latest.json 已是 0.3.39 但 latest.yml/latest-mac.yml 停在
+// 0.3.38;只查 latest.json 会幂等早退,补传永远跑不到。
+async function verifyPublishedAssets(latest, v) {
   const entries = Object.entries(latest?.assets || {});
   if (entries.length === 0) return { checked: 0, problems: ['latest.json 无 assets(清单异常)'] };
   const problems = [];
@@ -316,6 +327,10 @@ function verifyPublishedAssets(latest) {
     if (size == null) problems.push(`${kind} HEAD 失败`);
     else if (asset.size != null && size !== asset.size) problems.push(`${kind} 大小=${size} ≠ 清单 ${asset.size}`);
   }
+  const feeds = await checkFeedVersions({
+    v, baseUrl: `${CDN_BASE}/${KEY_PREFIX}`, fetchText: cdnFetchText, cacheBust: true,
+  });
+  for (const p of feeds.problems) problems.push(`feed ${p}`);
   return { checked: entries.length, problems };
 }
 
@@ -350,13 +365,23 @@ async function publishOne(runId, watchNotes, force) {
   // 清单一致)后直接标记 handled;dry-run 例外(显式要看完整清单)。
   if (!DRY_RUN) {
     const live = fetchCdnLatest();
-    const assetCheck = live?.version === v ? verifyPublishedAssets(live) : null;
+    const assetCheck = live?.version === v ? await verifyPublishedAssets(live, v) : null;
     const decision = decideIdempotentExit({ liveVersion: live?.version, runVersion: v, assetCheck });
     if (decision.action === 'skip') {
       if (decision.reason === 'superseded') {
         log(`⏭ 幂等早退:线上 v${decision.liveVersion} 已新于本 run 的 v${v},跳过旧版本发布`);
       } else {
-        log(`⏭ 幂等早退:CDN latest.json 已是 v${v},${decision.assetsChecked} 个资产 HEAD 大小一致;不下载、不上传`);
+        // electron-updater 取无 query 的固定 URL;边缘普通 GET 必须已是目标版本,
+        // 只靠 cache-buster 读源站不算数(2026-12-18 P0-1:边缘缓存 1 年)。
+        const edge = await checkFeedVersions({
+          v, baseUrl: `${CDN_BASE}/${KEY_PREFIX}`, fetchText: cdnFetchText, cacheBust: false,
+        });
+        if (edge.problems.length > 0) {
+          const err = new Error(`CDN 边缘普通 GET 仍未更新(${edge.problems.join(';')})——需刷新/清除这 5 个 feed URL 后重试`);
+          err.phase = 'edge-cache';
+          throw err;
+        }
+        log(`⏭ 幂等早退:CDN latest.json 已是 v${v},${decision.assetsChecked} 个资产 HEAD 大小一致;5 个 feed 普通 GET 均为 v${v};不下载、不上传`);
       }
       fs.rmSync(wd, { recursive: true, force: true });
       return {
@@ -366,7 +391,7 @@ async function publishOne(runId, watchNotes, force) {
       };
     }
     if (decision.reason === 'asset-check-failed') {
-      log(`⚠ CDN latest.json 已是 v${v},但资产读回异常(${decision.problems.join(';')})——继续完整发布以重传修复`);
+      log(`⚠ CDN latest.json 已是 v${v},但资产/feed 读回异常(${decision.problems.join(';')})——继续完整发布以重传修复`);
     }
   }
 
@@ -457,7 +482,7 @@ async function publishOne(runId, watchNotes, force) {
 
   // ── 效应端读回(hard-rule 32:断言成功必须读回,不看退出码)─────────────────
   try {
-    readback(v, files);
+    await readback(v, files);
   } catch (error) {
     error.phase = error.phase || 'readback';
     throw error;
@@ -469,13 +494,27 @@ async function publishOne(runId, watchNotes, force) {
   return { version: v, workdir: wd, files };
 }
 
-function readback(v, files) {
+async function readback(v, files) {
   const bust = `?_=${Date.now()}`;
   const cdn = JSON.parse(sh('curl', ['-fsS', '--max-time', '30', `${CDN_BASE}/${KEY_PREFIX}/latest.json${bust}`]));
   if (cdn.version !== v) die(`CDN latest.json 版本=${cdn.version} ≠ ${v}(上传未生效?)`);
   const api = JSON.parse(sh('curl', ['-fsS', '--max-time', '30', DEVOPS_API]));
   if (api.version !== v) die(`dev-ops API 版本=${api.version} ≠ ${v}`);
   log(`✓ 读回:CDN latest.json + dev-ops API 均为 v${v}`);
+  // 5 个更新 feed(2026-12-18 hmd 0.3.39 事故补齐):
+  //   ① 带 ?ts= 拉 latest.json/latest.yml/latest-mac.yml/appcast-arm64/x64:
+  //      version == v(XML 取 sparkle:version);latest.yml/latest-mac.yml 的
+  //      url/size/sha512/blockMapSize 与本地工件一致;appcast EdDSA 签名在场;
+  //   ② 不带 ?ts= 的普通 GET(electron-updater 实际请求)同样 version == v,
+  //      否则边缘缓存未更新 → 失败并提示刷新/清除 CDN。
+  const feedReport = await verifyReleaseFeeds({
+    v, files, baseUrl: `${CDN_BASE}/${KEY_PREFIX}`, fetchText: cdnFetchText,
+  });
+  if (feedReport.problems.length > 0) {
+    for (const p of feedReport.problems) log(`✗ feed 读回:${p}`);
+    throw new Error(`feed 读回失败(${feedReport.problems.length} 项):${feedReport.problems[0]}`);
+  }
+  log(`✓ 读回:5 个 feed(cache-buster)版本/清单/EdDSA 与工件一致,普通 GET 边缘已为 v${v}`);
   // 二进制读回(防清单对、包错/半同步):
   //   206 → 首 4MB 逐字节;200(七牛/CF 冷资源忽略 Range)→ Content-MD5 整包比对,
   //   头不可用再整包 sha256。响应体只落临时文件,不进 Node 堆(2026-12-05 ENOBUFS 修复)。
@@ -502,16 +541,13 @@ function saveState(s) {
 // desktop-build 无独立 run(workflow_call 归入 router run,工件也挂在 router run 下),
 // 只能靠 job 名识别;旧 handoff 时代的成功构建 run conclusion=failure(含已死 handoff),
 // 故只看构建腿 job 成败 + 工件齐全 + 版本未在线,三重护栏,不依赖 run conclusion。
-async function runHasDesktopBuildJobs(runId) {
+// 2026-12-18 hmd 0.3.39 事故(复盘 D10 / item 43):router run 先有非构建 job
+// (resolve params 等)而构建腿尚未注册,旧逻辑把它当 non-desktop 永久 skipped。
+// 判定抽到 local-desktop-publish-watch.mjs:未终态且无构建腿 → pending;仅终态且
+// 确无构建腿才 non-desktop;skipped 时写日志/告警并留审计字段。
+async function runHasDesktopBuildJobs(runId, runInfo) {
   const jobs = (await ghJson(`actions/runs/${runId}/jobs?per_page=50`, `github api actions/runs/${runId}/jobs`)).jobs;
-  // run 刚创建时 jobs 可能尚未注册(列表为空)——返回 pending,本轮不标任何状态,
-  // 下轮再看;2026-11-18 v0.3.17 被误标 skipped 永久跳过 2.5 小时定案
-  if (jobs.length === 0) return { pending: true };
-  // job 名带 "desktop-build / " 前缀(workflow_call 归属),匹配核心名即可
-  const legs = jobs.filter((j) => /mac dmg\+zip|win nsis/.test(j.name));
-  if (legs.length === 0) return null; // 非 desktop-build 触发的 router run
-  const ok = legs.filter((j) => j.conclusion === 'success').length;
-  return { legs: legs.length, ok };
+  return classifyRunJobs({ jobs, run: runInfo });
 }
 
 // ── 扫描阶段看门狗 + 心跳 ─────────────────────────────────────────
@@ -529,6 +565,7 @@ function beat() {
 async function watch() {
   loadKeys();
   log(`watch 模式启动:每 ${WATCH_INTERVAL_S}s 扫一次 ${REPO} router runs(desktop-build job 识别)`);
+  const pendingLogged = new Set(); // legs 未注册只播报一次/run,防每轮刷屏
   for (;;) {
     const state = loadState();
     let todo = null;                        // 扫描阶段只挑一个待发 run,发布放下半段(不看门狗)
@@ -546,13 +583,32 @@ async function watch() {
       };
       const runs = (await ghJson('actions/runs?per_page=10', 'github api actions/runs')).workflow_runs.filter((r) => due(r));
       for (const r of runs) {
-        const legs = await runHasDesktopBuildJobs(r.id);
-        // 顺序铁律:null=非 desktop-build run(desktop-ci/windows-test 等)必须先分流;
-        // 先读 legs.pending 会 TypeError,循环首遇非构建 run 即整轮中断——2026-11-27
-        // desktop-ci 每 15min 派发后 watcher 全程空转(Cannot read properties of null)。
-        if (legs && legs.pending) continue;         // jobs 未注册,下轮再看(不标 skipped)
-        if (!legs) { state.handled[r.id] = { skipped: 'non-desktop' }; saveState(state); continue; }
-        if (legs.ok !== legs.legs) continue;         // 构建腿未全绿,等 release-watch 重试救活
+        const verdict = await runHasDesktopBuildJobs(r.id, r);
+        if (verdict.status === 'pending') {
+          // jobs 未注册 / 构建腿尚未注册且 run 未终态:下轮再看,绝不标 skipped。
+          if (verdict.reason === 'legs-not-registered' && !pendingLogged.has(r.id)) {
+            pendingLogged.add(r.id);
+            log(`⏳ run ${r.id} 尚未注册 desktop-build 构建腿(status=${r.status ?? '?'};已有 jobs=${(verdict.jobNames || []).join(', ')}),保持 pending 不标 skipped,下轮再看`);
+          }
+          continue;
+        }
+        if (verdict.status === 'non-desktop') {
+          // 仅 run 已终态且确无构建腿才标 non-desktop;写日志 + stderr 告警(launchd err log)+
+          // state 审计字段(2026-12-18 误标 skipped 无告警,靠人工查 state.json 才发现)。
+          const detail = `run 已终态(status=${verdict.runStatus ?? r.status ?? '?'}, conclusion=${verdict.conclusion ?? r.conclusion ?? '?'})且无 desktop-build 构建腿(jobs=${verdict.jobNames.join(', ') || '<无>'})`;
+          log(`⚠ 跳过 run ${r.id}(non-desktop):${detail}`);
+          console.error(`⚠ [hmd-local-publish][alert] run ${r.id} 标记 skipped: non-desktop — ${detail}`);
+          state.handled[r.id] = {
+            skipped: 'non-desktop',
+            skippedAt: new Date().toISOString(),
+            runStatus: verdict.runStatus ?? r.status ?? null,
+            conclusion: verdict.conclusion ?? r.conclusion ?? null,
+            jobs: verdict.jobNames,
+          };
+          saveState(state);
+          continue;
+        }
+        if (verdict.ok !== verdict.legs) continue;   // 构建腿未全绿,等 release-watch 重试救活
         todo = { run: r };                          // 幂等判断下沉到 publishOne(先读 appcast 版本)
         break;                                     // 一次只发一个,发完下轮继续
       }
