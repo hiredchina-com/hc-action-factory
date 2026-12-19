@@ -78,3 +78,25 @@ scripts/install-automerge-watcher.sh --uninstall # 卸载
 
 hunter-mate 发版七牛镜像:release workflow 把发布产物(tgz + latest.json +
 原生依赖 nativeDeps)传到 `image.hiredchina.com/hunter-mate-releases`。
+
+## PR CI（`.github/workflows/pr-ci.yml`）
+
+`pull_request`（及手动 `workflow_dispatch`）触发的工厂仓门禁,不依赖任何
+secrets,fork PR 也可运行。两个 required check(需管理员在 branch protection 配置):
+
+- **`pr-ci-workflow-lint`**:actionlint 1.7.12(`-shellcheck=`,关闭 shellcheck
+  以免误伤既有风格告警)+ `node scripts/check-workflow-syntax.mjs`(YAML 解析
+  全部 `.github/workflows/*.yml`;对非 pwsh/powershell/cmd/python 的 `run:` 块
+  做 `bash -n`,Windows runner 默认 shell 视为 pwsh);
+- **`pr-ci-script-tests`**:`node scripts/run-script-tests.mjs`(按
+  `scripts/*.test.mjs` 与 `scripts/test-*.mjs` 逐个运行全部脚本测试,汇总失败,
+  单个失败/超时不掩盖其他测试)。
+
+本地等价验证(需要 Node 22 + `bash`;首次先 `npm ci --ignore-scripts`):
+
+```bash
+node scripts/check-workflow-syntax.mjs
+node scripts/run-script-tests.mjs
+# 若本机装了 actionlint:
+actionlint -shellcheck= .github/workflows/*.yml
+```
