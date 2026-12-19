@@ -92,7 +92,7 @@ secrets,fork PR 也可运行。两个 required check(需管理员在 branch prot
   `scripts/*.test.mjs` 与 `scripts/test-*.mjs` 逐个运行全部脚本测试,汇总失败,
   单个失败/超时不掩盖其他测试)。
 
-本地等价验证(需要 Node 22 + `bash`;首次先 `npm ci --ignore-scripts`):
+本地等价验证(需要 Node 22 + `bash` + `pnpm`(local-pipeline 测试会调用);首次先 `npm ci --ignore-scripts`):
 
 ```bash
 node scripts/check-workflow-syntax.mjs

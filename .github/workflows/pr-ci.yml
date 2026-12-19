@@ -75,5 +75,8 @@ jobs:
       - name: Install dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund
 
+      - name: Install pnpm (local-pipeline tests invoke pnpm)
+        run: npm install -g pnpm@9.15.9
+
       - name: Run all script tests
         run: node scripts/run-script-tests.mjs
