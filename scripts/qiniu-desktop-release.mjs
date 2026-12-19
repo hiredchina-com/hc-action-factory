@@ -7,7 +7,10 @@
 //      + --extra-file(可重复):zip/blockmap 等自动更新载体,同入 v<version>/
 //   2. 上传 --root-file(可重复,latest.yml/latest-mac.yml 自动更新清单)→ key-prefix
 //      根目录(electron-updater generic provider 固定取 <url>/latest*.yml);
-//      清单内 files[].url 是相对路径 v<version>/xxx(与第 1 步目录口径衔接)
+//      清单内 files[].url 是相对路径 v<version>/xxx(与第 1 步目录口径衔接)。
+//      根目录可变清单(latest.yml/latest-mac.yml/appcast-*.xml/latest.json)禁止按
+//      大小跳过,必须无条件覆盖上传(size-skip 仅对 v<version>/ 下不可变 key 生效,见
+//      qiniu-desktop-upload-policy.mjs;2026-12-18 hmd 0.3.39 事故)
 //   3. 写并上传 latest.json = {version, publishedAt, notes, assets:{mac,win}}(下载页消费)
 //   4. 列出现有 v*/ 主包,semver 降序,删除超出 --keep 的旧版本目录
 //   5. CDN 刷新 latest.json + 全部 root-file(fusion;失败 exit 2 打 warning 不阻断)
@@ -28,10 +31,12 @@
 // FID-121 教训:runner→七牛上传域间歇被封,走 curl + up 主机 fallback 链。
 import { createHmac } from 'node:crypto';
 import { remoteContentLength } from './qiniu-object-size.mjs';
+import { isImmutableVersionKey, shouldSkipExistingUpload } from './qiniu-desktop-upload-policy.mjs';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 function arg(name, dflt) {
   const i = process.argv.indexOf(`--${name}`);
@@ -63,9 +68,7 @@ const UPLOAD_HOSTS = ['up-z2.qiniup.com', 'up-z0.qiniup.com', 'up.qiniup.com'];
 
 const AK = process.env.QINIU_ACCESS_KEY || '';
 const SK = process.env.QINIU_SECRET_KEY || '';
-if (!AK || !SK) { console.error('✗ QINIU_ACCESS_KEY/QINIU_SECRET_KEY 未设置'); process.exit(1); }
-if (!VERSION) { console.error('✗ --version 必填'); process.exit(1); }
-if (!MAC_FILE && !WIN_FILE) { console.error('✗ --mac-file/--win-file 至少其一'); process.exit(1); }
+// 参数/密钥校验在 main() 里做(import 本模块做单测时不应 process.exit)
 
 // qiniu token 编码:**保留 padding**(2026-11-03 实证修正)。旧实现去 padding,form/mkblk
 // 在 policy JSON 长度 mod 3 != 0 时一律 401 bad token(v0.2.0 四轮发布全灭根因;
@@ -233,21 +236,12 @@ function remoteObjectSize(key) {
   return remoteContentLength(`${BASE_URL}/${key}`);
 }
 
-async function uploadFile(key, filePath) {
-  // 断点续跑(v0.3.2 二轮实证):job 6h 硬杀后重跑,已完成的大文件整传浪费窗口期带宽
-  // (arm64 dmg 835MB 已落,重跑又传一遍 = 白烧 25min)。服务端同尺寸对象即跳过;
-  // 版本 key 不可变,同尺寸视为同一产物。stat 401/404(无管理权限/不存在)时
-  // 回落到 CDN HEAD 复核,避免「无管理权限就重复整包上传」(2026-12-05 重试 ~3GB 事故)。
-  const localSize = fs.statSync(filePath).size;
-  const remoteSize = remoteObjectSize(key);
-  if (remoteSize != null && remoteSize === localSize) {
-    console.log(`⏭ ${key} 已存在(尺寸一致 ${remoteSize}),跳过上传`);
-    return { skipped: true };
-  }
-  // 路径优先级(2026-11-07 v0.3.2 实证重排):v1 并发块(12 连接聚合,窗口期 ~2MB/s+,650MB≈数min)
-  // → v2 分片(单连接顺序,节流下会磨死,仅作兜底)→ 单连接 form(保底)。
-  // 原顺序 v2 优先:v2 顺序片 5min/片 × 100 片 + 共用 1h token 过期 401 死循环,
-  // publish job 6h 硬杀(v0.3.2 首轮发布灭因)。
+/** 默认上传链: v1 并发块 → v2 分片 → 单连接 form。
+ *  路径优先级(2026-11-07 v0.3.2 实证重排):v1 并发块(12 连接聚合,窗口期 ~2MB/s+,650MB≈数min)
+ *  → v2 分片(单连接顺序,节流下会磨死,仅作兜底)→ 单连接 form(保底)。
+ *  原顺序 v2 优先:v2 顺序片 5min/片 × 100 片 + 共用 1h token 过期 401 死循环,
+ *  publish job 6h 硬杀(v0.3.2 首轮发布灭因)。 */
+async function uploadWithFallbacks(key, filePath) {
   try {
     return await uploadFileV1Blocks(key, filePath);
   } catch (e) {
@@ -259,6 +253,35 @@ async function uploadFile(key, filePath) {
     console.log(`⚠ 分片 v2 不可用(${e.message}),回退单连接 form 上传(慢但保底)`);
     return uploadFileMonolithic(key, filePath);
   }
+}
+
+/** 上传一个对象。
+ *  断点续跑(v0.3.2 二轮实证)只对 `v<version>/` 下不可变 key 生效:stat(401 回落 CDN HEAD)
+ *  报同尺寸即跳过。根目录可变清单(latest.yml / latest-mac.yml / appcast-*.xml / latest.json)
+ *  **禁止按大小跳过**——2026-12-18 hmd 0.3.39 事故:新清单与旧版等长(397/934B)被误跳过,
+ *  electron-updater 停在 0.3.38。可变清单无条件覆盖上传(uploadToken 的 insertOnly:0 允许覆盖)。
+ *  opts(便于单测注入):keyPrefix / forceOverwrite / probeRemoteSize / uploadImpl / log。 */
+export async function uploadFile(key, filePath, opts = {}) {
+  const {
+    keyPrefix = KEY_PREFIX,
+    forceOverwrite = false,
+    probeRemoteSize = remoteObjectSize,
+    uploadImpl = uploadWithFallbacks,
+    log = (m) => console.log(m),
+  } = opts;
+  if (forceOverwrite || !isImmutableVersionKey(key, keyPrefix)) {
+    log(forceOverwrite
+      ? `↻ ${key} 强制覆盖上传(不按大小跳过)`
+      : `↻ ${key} 可变清单(非 v<ver>/ 路径),无条件覆盖上传(不按大小跳过)`);
+  } else {
+    const localSize = fs.statSync(filePath).size;
+    const remoteSize = probeRemoteSize(key);
+    if (shouldSkipExistingUpload({ key, keyPrefix, localSize, remoteSize, forceOverwrite })) {
+      log(`⏭ ${key} 已存在(尺寸一致 ${remoteSize}),跳过上传`);
+      return { skipped: true };
+    }
+  }
+  return uploadImpl(key, filePath);
 }
 
 async function uploadFileMultipart(key, filePath) {
@@ -393,7 +416,10 @@ function semverDesc(a, b) {
 }
 
 // ---------- main ----------
-(async () => {
+async function main() {
+  if (!AK || !SK) { console.error('✗ QINIU_ACCESS_KEY/QINIU_SECRET_KEY 未设置'); process.exit(1); }
+  if (!VERSION) { console.error('✗ --version 必填'); process.exit(1); }
+  if (!MAC_FILE && !WIN_FILE) { console.error('✗ --mac-file/--win-file 至少其一'); process.exit(1); }
   const publishedAt = new Date().toISOString();
   const versionDir = `v${VERSION}`;
   const assets = {};
@@ -414,37 +440,44 @@ function semverDesc(a, b) {
 
   for (const [kind, file, name, sha] of uploads) {
     const key = `${KEY_PREFIX}/${versionDir}/${name}`;
-    await withRetry(`upload ${key}`, () => uploadFile(key, file));
+    const res = await withRetry(`upload ${key}`, () => uploadFile(key, file));
     assets[kind] = {
       url: `${BASE_URL}/${key}`,
       sha256: sha,
       size: fs.statSync(file).size,
     };
-    console.log(`✓ 上传 ${key}(${assets[kind].size} 字节)`);
+    console.log(res?.skipped
+      ? `⏭ 跳过 ${key}(远端同尺寸,断点续跑)`
+      : `✓ 上传 ${key}(${assets[kind].size} 字节)`);
   }
 
   // 自动更新载体(zip/blockmap):进 v<version>/,不参与 latest.json 资产形状
   for (const file of EXTRA_FILES) {
     if (!fs.existsSync(file)) { console.error(`✗ extra-file 不存在: ${file}`); process.exit(1); }
     const key = `${KEY_PREFIX}/${versionDir}/${path.basename(file)}`;
-    await withRetry(`upload ${key}`, () => uploadFile(key, file));
-    console.log(`✓ 上传 ${key}(${fs.statSync(file).size} 字节)`);
+    const res = await withRetry(`upload ${key}`, () => uploadFile(key, file));
+    console.log(res?.skipped
+      ? `⏭ 跳过 ${key}(远端同尺寸,断点续跑)`
+      : `✓ 上传 ${key}(${fs.statSync(file).size} 字节)`);
   }
 
-  // 自动更新清单(latest.yml/latest-mac.yml):落 key-prefix 根,最后于所有二进制
+  // 自动更新清单(latest.yml/latest-mac.yml):落 key-prefix 根,最后于所有二进制。
+  // 可变清单无条件覆盖上传(uploadFile 内部禁止 size-skip);若仍返回 skipped 视为策略被破坏,硬失败。
   for (const file of ROOT_FILES) {
     if (!fs.existsSync(file)) { console.error(`✗ root-file 不存在: ${file}`); process.exit(1); }
     const key = `${KEY_PREFIX}/${path.basename(file)}`;
-    await withRetry(`upload ${key}`, () => uploadFile(key, file));
-    console.log(`✓ 上传 ${key}`);
+    const res = await withRetry(`upload ${key}`, () => uploadFile(key, file));
+    if (res?.skipped) throw new Error(`根目录可变清单 ${key} 被跳过上传(违反禁止 size-skip 策略)`);
+    console.log(`✓ 覆盖上传 ${key}(${fs.statSync(file).size} 字节)`);
   }
 
   const latest = { version: VERSION, publishedAt, notes: NOTES || undefined, assets };
   const latestKey = `${KEY_PREFIX}/latest.json`;
   const tmp = path.join(os.tmpdir(), `hmd-latest-${Date.now()}.json`);
   fs.writeFileSync(tmp, JSON.stringify(latest, null, 2));
-  await withRetry(`upload ${latestKey}`, () => uploadFile(latestKey, tmp));
-  console.log(`✓ 上传 ${latestKey}`);
+  const latestRes = await withRetry(`upload ${latestKey}`, () => uploadFile(latestKey, tmp));
+  if (latestRes?.skipped) throw new Error(`根目录可变清单 ${latestKey} 被跳过上传(违反禁止 size-skip 策略)`);
+  console.log(`✓ 覆盖上传 ${latestKey}(${fs.statSync(tmp).size} 字节)`);
 
   // 清理旧版本目录(best-effort:AK/SK 无管理权限时 401 降级 exit 2)
   let degraded = false;
@@ -470,4 +503,17 @@ function semverDesc(a, b) {
 
   console.log(`✓ desktop release ${VERSION} 发布完成(${Object.keys(assets).join('+') || '无产物'})`);
   process.exit(degraded ? 2 : 0);
-})().catch((e) => { console.error(`✗ 发布硬失败: ${e.message}`); process.exit(1); });
+}
+
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+}
+
+if (isMainModule()) {
+  main().catch((e) => { console.error(`✗ 发布硬失败: ${e.message}`); process.exit(1); });
+}
