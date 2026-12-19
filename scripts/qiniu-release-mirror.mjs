@@ -34,10 +34,11 @@
 //   5. 列出现有主包 *.tgz(native/ 子目录不参与),semver 降序,删除超出 --keep 的旧版本
 //      (该 AK/SK 无 rsf/rs 管理权限,已知 401 降级,FID-102;清理靠 keep 上限容忍)
 //   6. CDN 刷新 latest.json 与 tgz URL(fusion /v2/tune/refresh;失败 exit 2 打
-//      ::warning:: 注解可见,不阻断 release——job 级 continue-on-error)
+//      ::warning:: 注解可见;工作流对 rc=2 仅告警,硬失败 rc=1 与 latest.json
+//      版本读回不符会让 cdn_mirror 硬门变红)
 //
-// 退出码:0 全绿;2 有降级(清理 401/刷新失败等通道增强项),job 显红不阻断;
-//        1 硬失败(主包上传失败 / 任一 nativeDeps 镜像失败——hmh#58 补发实证:
+// 退出码:0 全绿;2 有降级(清理 401/刷新失败等通道增强项,latest.json 已写入,
+//        工作流仅告警);1 硬失败(主包上传失败 / 任一 nativeDeps 镜像失败——hmh#58 补发实证:
 //          better-sqlite3 缺份让所有用户 server 起不来;keytar 缺份让 CDN 通道
 //          承诺的"零 registry 安装"破裂,同样是硬失败)。
 //

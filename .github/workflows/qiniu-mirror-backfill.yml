@@ -2,9 +2,10 @@ name: qiniu-mirror-backfill
 
 # 为【已发布】版本手动重跑七牛 CDN 镜像 / 补 latest.json(仅 workflow_dispatch)。
 #
-# 背景:pnpm-release.yml 的 cdn_mirror job 是发布后增强通道(continue-on-error)。
-# runner→七牛 up* 上传域偶发被掐时,tgz 可能已落 CDN 但步骤 exit 1、latest.json
-# 未更新(hunter-mate 0.1.47 / 0.1.46 实证)。本 workflow 复用同一
+# 背景:pnpm-release.yml 的 cdn_mirror job 已是发布后硬门(失败即红,latest.json
+# 版本读回不符即红;rc=2 降级仅告警)。runner→七牛 up* 上传域偶发被掐时,tgz
+# 可能已落 CDN 但步骤 exit 1、latest.json 未更新(hunter-mate 0.1.47 / 0.1.46 实证)。
+# 本 workflow 复用同一
 # scripts/qiniu-release-mirror.mjs:从 npm registry 拉已发布 tgz → 上传 tgz +
 # 镜像 nativeDeps → 写并上传 latest.json → prune → CDN refresh。
 #

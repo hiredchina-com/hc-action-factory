@@ -23,6 +23,7 @@ name: pipeline/pnpm-release
 #     {"event_type":"sync-deps","payload":{"package":"kit","source_repository":"hiredchina-com/chromepilot","version_from":"packages/kit"}}
 #   ],
 #   "cdn_mirror": {                                # 可选:发布后把包 tgz 镜像到七牛 CDN(供 CLI 自更新回退下载)
+#                                                   # 配置后为硬门:硬失败或 latest.json 版本读回不符即红(F2⑥/F6)
 #     "package_dir": "packages/cli",               # npm pack 的目录
 #     "bucket": "hcweb-temp-file",
 #     "key_prefix": "hunter-mate-releases",
@@ -428,6 +429,25 @@ jobs:
         with:
           persist-credentials: false
 
+      # release-gate F2①:upload-artifact@v4 没有 artifact-name 输出(run 50229521211 根因)。
+      # artifact_name 必须是确定性表达式且非空、并与 Build+QA 上传的 name 完全一致;
+      # 在下载/暴露任何凭证前断言,避免空 name 导致 download 全量解到子目录。
+      - name: Assert immutable artifact name
+        env:
+          ARTIFACT_NAME: ${{ needs.hunter-mate-build-qa.outputs.artifact_name }}
+          EXPECTED_ARTIFACT_NAME: hunter-mate-release-${{ inputs.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ARTIFACT_NAME:-}" ]; then
+            echo "✗ hunter-mate-build-qa.outputs.artifact_name 为空(release-gate F2①)" >&2
+            exit 1
+          fi
+          if [ "$ARTIFACT_NAME" != "$EXPECTED_ARTIFACT_NAME" ]; then
+            echo "✗ artifact_name($ARTIFACT_NAME) ≠ 上传 name($EXPECTED_ARTIFACT_NAME)" >&2
+            exit 1
+          fi
+          echo "✓ immutable artifact name: $ARTIFACT_NAME"
+
       - name: Set up Node and npm registry auth
         uses: actions/setup-node@v4
         with:
@@ -463,6 +483,41 @@ jobs:
             --source-sha "${{ inputs.sha }}" \
             --run-id "${{ github.run_id }}" \
             --run-attempt "${{ github.run_attempt }}"
+
+      # release-gate F2②:发布前 dry-run 预检「已存在版本 vs registry integrity」。
+      # 此前校验在逐包 publish 循环里,第二个包不一致时第一个包可能已发布;
+      # 这里在暴露 NPM_TOKEN 之前一次比对所有包,任何不一致/无法读取即整批中止。
+      - name: Preflight existing npm versions (integrity dry-run)
+        env:
+          REGISTRY: https://registry.npmjs.org/
+        run: |
+          set -euo pipefail
+          ARTIFACT_DIR="$RUNNER_TEMP/hunter-mate-download"
+          CONTRACT="$ARTIFACT_DIR/metadata.json"
+          test "$(jq -r '.schema' "$CONTRACT")" = "harness.release-broker/v1"
+          EXISTING=0
+          while IFS= read -r entry; do
+            NAME=$(jq -r '.name' <<< "$entry")
+            VERSION=$(jq -r '.version' <<< "$entry")
+            TARBALL="$ARTIFACT_DIR/$(jq -r '.filename' <<< "$entry")"
+            test -s "$TARBALL"
+            EXISTING_INTEGRITY=$(npm view "${NAME}@${VERSION}" dist.integrity --registry "$REGISTRY" 2>/dev/null || true)
+            if [ -n "$EXISTING_INTEGRITY" ]; then
+              LOCAL_INTEGRITY="sha512-$(openssl dgst -sha512 -binary "$TARBALL" | openssl base64 -A)"
+              if [ "$EXISTING_INTEGRITY" != "$LOCAL_INTEGRITY" ]; then
+                echo "✗ preflight: ${NAME}@${VERSION} 已存在但 registry integrity 与 Build tarball 不一致" >&2
+                exit 1
+              fi
+              echo "✓ preflight: ${NAME}@${VERSION} 已存在且 integrity 一致(publish 将跳过)"
+              EXISTING=$((EXISTING+1))
+            elif npm view "${NAME}@${VERSION}" version --registry "$REGISTRY" >/dev/null 2>&1; then
+              echo "✗ preflight: ${NAME}@${VERSION} 已存在但无法读取 dist.integrity,拒绝继续" >&2
+              exit 1
+            else
+              echo "✓ preflight: ${NAME}@${VERSION} 尚未发布(dry-run,无副作用)"
+            fi
+          done < <(jq -c '.packages[]' "$CONTRACT")
+          echo "✓ preflight passed: existing=$EXISTING (checks=$(jq '.packages | length' "$CONTRACT"))"
 
       - name: Publish exact tarballs and read back registry
         env:
@@ -582,17 +637,18 @@ jobs:
             --notes-file release_notes.md
 
   cdn_mirror:
-    name: Mirror tgz to Qiniu CDN (optional)
+    name: Mirror tgz to Qiniu CDN (hard gate)
     # CLI 自更新回退通道(FID-102):npm 发布后把 tgz + latest.json 镜像到七牛,
-    # 只保留最近 keep 个版本。镜像失败不阻断 release(continue-on-error),
-    # 也不并入 finalize 状态——它是增强通道,不是发布正确性的一部分。
+    # 只保留最近 keep 个版本。release-gate F2⑥/F6:硬门——脚本硬失败(rc=1)、
+    # 缺 Secrets 或 latest.json 版本读回 ≠ 目标版本 → job 红并由 finalize 标 failure;
+    # 脚本 rc=2(清理 401/fusion 刷新失败等已知降级,latest.json 已写入)仅告警,
+    # 避免正常发布因七牛 AK 无管理权限而误红。
     needs: [detect, publish, hunter-mate-publish]
     if: |
       always() &&
       ((inputs.repository != 'hiredchina-com/hunter-mate' && needs.publish.result == 'success') ||
        (inputs.repository == 'hiredchina-com/hunter-mate' && needs.hunter-mate-publish.result == 'success')) &&
       fromJSON(inputs.params_json).cdn_mirror != null
-    continue-on-error: true
     runs-on: ubuntu-latest
     steps:
       # FID-024 iter18: 镜像脚本经 gh api 按内容取到 workspace(actions/checkout 在目标
@@ -672,28 +728,58 @@ jobs:
           MIRROR: ${{ toJSON(fromJSON(inputs.params_json).cdn_mirror) }}
           VERSION: ${{ needs.detect.outputs.version }}
         run: |
-          set -uo pipefail
+          set -euo pipefail
           if [ -z "${QINIU_ACCESS_KEY:-}" ] || [ -z "${QINIU_SECRET_KEY:-}" ]; then
-            echo "⚠ 工厂仓未配置 QINIU_ACCESS_KEY/QINIU_SECRET_KEY Secrets,跳过 CDN 镜像(CLI 回退通道不可用,但不影响发布)"
-            exit 0
+            echo "✗ 工厂仓未配置 QINIU_ACCESS_KEY/QINIU_SECRET_KEY Secrets,CDN 镜像硬门失败(如该仓不需要 CDN 镜像,请移除 params.cdn_mirror)" >&2
+            exit 1
           fi
           DIR=$(jq -r '.package_dir // "packages/cli"' <<< "$MIRROR")
           NAME=$(node -p "require('./${DIR}/package.json').name")
           # hmh#58/0.1.17 实证:本地 pack 源码目录打出 2.4kB 残缺包(files 限定
           # dist/ 而本 job 不构建);改从 registry 拉已发布 tgz(脚本内 24 次线性退避
           # 5s→30s ≈11min 预算吞索引延迟——0.1.29/0.1.30 实证 12×5s 不够),镜像===用户实际装到的包
-          node qiniu-release-mirror.mjs \
+          # GitHub Actions run step 默认 shell 是 bash -e,不能写成 `node ...; rc=$?`
+          # (脚本退出 2 会在赋值前就被 -e 中止,降级处理永远走不到);用 if/else 捕获。
+          if node qiniu-release-mirror.mjs \
             --dir "$DIR" \
             --pack-spec "${NAME}@${VERSION}" \
             --version "$VERSION" \
             --bucket "$(jq -r '.bucket // "hcweb-temp-file"' <<< "$MIRROR")" \
             --key-prefix "$(jq -r '.key_prefix // "releases"' <<< "$MIRROR")" \
             --keep "$(jq -r '.keep // 5' <<< "$MIRROR")" \
-            --base-url "$(jq -r '.base_url // "https://tempfile.hiredchina.com"' <<< "$MIRROR")"
+            --base-url "$(jq -r '.base_url // "https://tempfile.hiredchina.com"' <<< "$MIRROR")"; then
+            rc=0
+          else
+            rc=$?
+          fi
+          # 退出码约定同 qiniu-release-mirror:0 全绿;2 有降级(管理接口 401/fusion 刷新失败,
+          # tgz/latest.json 已写入);1 硬失败。硬门只对硬失败与效应端读回不达标判红。
+          if [ "$rc" -eq 2 ]; then
+            echo "::warning::cdn_mirror ${VERSION} 镜像完成但有降级项(见上方 ⚠ 日志;latest.json 仍按硬门读回校验)"
+          elif [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+          # release-gate F6 硬门:效应端 latest.json 必须已指向目标版本,不再出现
+          # 「run 绿但 CDN latest.json 仍是旧版本」。?ts= 绕过边缘缓存核对源站;
+          # 读回预算线性退避 5s→30s(至多 8 次),吃满上传后传播延迟,避免误红。
+          READBACK_BASE_URL=$(jq -r '.base_url // "https://tempfile.hiredchina.com"' <<< "$MIRROR")
+          READBACK_KEY_PREFIX=$(jq -r '.key_prefix // "releases"' <<< "$MIRROR")
+          READBACK_URL="${READBACK_BASE_URL%/}/${READBACK_KEY_PREFIX%/}/latest.json"
+          READBACK_VERSION=""
+          for attempt in $(seq 1 8); do
+            READBACK_VERSION=$(curl -fsS --max-time 30 "${READBACK_URL}?ts=$(date +%s)" 2>/dev/null | jq -r '.version // empty' 2>/dev/null || true)
+            [ "$READBACK_VERSION" = "$VERSION" ] && break
+            sleep $(( attempt*5 < 30 ? attempt*5 : 30 ))
+          done
+          if [ "$READBACK_VERSION" != "$VERSION" ]; then
+            echo "✗ CDN latest.json 版本读回='${READBACK_VERSION:-<empty>}' ≠ 目标版本 '${VERSION}' (${READBACK_URL})" >&2
+            exit 1
+          fi
+          echo "✓ CDN latest.json 读回版本=$VERSION (${READBACK_URL})"
 
   finalize:
     name: finalize (status + notify)
-    needs: [detect, publish, hunter-mate-build-qa, hunter-mate-publish, release]
+    needs: [detect, publish, hunter-mate-build-qa, hunter-mate-publish, release, cdn_mirror]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -708,6 +794,7 @@ jobs:
           HM_BUILD: ${{ needs.hunter-mate-build-qa.result }}
           HM_PUBLISH: ${{ needs.hunter-mate-publish.result }}
           RELEASE: ${{ needs.release.result }}
+          CDN_MIRROR: ${{ needs.cdn_mirror.result }}
         run: |
           set -euo pipefail
           if [ "$TARGET" = "hiredchina-com/hunter-mate" ]; then
@@ -717,11 +804,11 @@ jobs:
             EFFECTIVE_BUILD="skipped"
             EFFECTIVE_PUBLISH="$PUBLISH"
           fi
-          if [[ "$DETECT" == "failure" || "$EFFECTIVE_BUILD" == "failure" || "$EFFECTIVE_PUBLISH" == "failure" || "$RELEASE" == "failure" ]]; then
+          if [[ "$DETECT" == "failure" || "$EFFECTIVE_BUILD" == "failure" || "$EFFECTIVE_PUBLISH" == "failure" || "$RELEASE" == "failure" || "$CDN_MIRROR" == "failure" ]]; then
             echo "state=failure" >> "$GITHUB_OUTPUT"; echo "emoji=[FAIL]" >> "$GITHUB_OUTPUT"
-          elif [[ "$DETECT" == "success" && ( "$EFFECTIVE_PUBLISH" == "success" || "$EFFECTIVE_PUBLISH" == "skipped" ) && ( "$RELEASE" == "success" || "$RELEASE" == "skipped" ) ]]; then
+          elif [[ "$DETECT" == "success" && ( "$EFFECTIVE_PUBLISH" == "success" || "$EFFECTIVE_PUBLISH" == "skipped" ) && ( "$RELEASE" == "success" || "$RELEASE" == "skipped" ) && ( "$CDN_MIRROR" == "success" || "$CDN_MIRROR" == "skipped" ) ]]; then
             echo "state=success" >> "$GITHUB_OUTPUT"; echo "emoji=[OK]" >> "$GITHUB_OUTPUT"
-          elif [[ "$DETECT" == "cancelled" || "$EFFECTIVE_BUILD" == "cancelled" || "$EFFECTIVE_PUBLISH" == "cancelled" || "$RELEASE" == "cancelled" ]]; then
+          elif [[ "$DETECT" == "cancelled" || "$EFFECTIVE_BUILD" == "cancelled" || "$EFFECTIVE_PUBLISH" == "cancelled" || "$RELEASE" == "cancelled" || "$CDN_MIRROR" == "cancelled" ]]; then
             echo "state=error" >> "$GITHUB_OUTPUT"; echo "emoji=[CANCEL]" >> "$GITHUB_OUTPUT"
           else
             echo "state=error" >> "$GITHUB_OUTPUT"; echo "emoji=[LOG]" >> "$GITHUB_OUTPUT"
@@ -736,7 +823,7 @@ jobs:
           sha: ${{ inputs.sha }}
           state: ${{ steps.state.outputs.state }}
           context: ${{ fromJSON(inputs.params_json).status_context || 'factory/pnpm-release' }}
-          description: "release v${{ needs.detect.outputs.version }}: detect=${{ needs.detect.result }} build=${{ steps.state.outputs.effective_build }} publish=${{ steps.state.outputs.effective_publish }} release=${{ needs.release.result }}"
+          description: "release v${{ needs.detect.outputs.version }}: detect=${{ needs.detect.result }} build=${{ steps.state.outputs.effective_build }} publish=${{ steps.state.outputs.effective_publish }} release=${{ needs.release.result }} mirror=${{ needs.cdn_mirror.result }}"
 
       - name: "Notify start (parity: 原实现在结束时补发 START)"
         if: ${{ steps.state.outputs.state != 'error' && fromJSON(inputs.params_json).notify.start != false }}
@@ -769,5 +856,6 @@ jobs:
             - build: ${{ steps.state.outputs.effective_build }}
             - publish: ${{ steps.state.outputs.effective_publish }}
             - release: ${{ needs.release.result }}
+            - mirror: ${{ needs.cdn_mirror.result }}
             - version: `${{ needs.detect.outputs.version }}`
             - 链接: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
