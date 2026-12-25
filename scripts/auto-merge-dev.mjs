@@ -9,8 +9,12 @@
  *     完全隔离;上一轮中断/冲突残留自动清理(reset --hard + clean)
  *   - 合并语义与原 GH workflow 一致:checkout -B main origin/main →
  *     merge --no-edit origin/dev → push main;冲突时 abort + 开/追加 gh issue
+ *   - **dev-ops 专用状态门**:仅 hiredchina-com/dev-ops 在合并/推送前查询
+ *     origin/dev 候选 head 的 factory/dev-ops-ci 最新状态,必须精确 success;
+ *     且只允许 main 快进到已测 dev head(main 非 dev 祖先即拒绝,不生成新
+ *     merge commit)。其他注册仓保持原行为。查询/API 异常一律 fail closed。
  *   - 单实例锁(mkdir + pid),launchd 轮询重叠时后到者直接退出
- *   - gh CLI 只用于冲突上报(本地凭据),合并不依赖 GitHub API
+ *   - gh CLI 用于冲突上报及 dev-ops 状态查询(本地凭据),合并不依赖 GitHub API
  *
  * 用法:
  *   node scripts/auto-merge-dev.mjs              # 全部注册仓一轮
@@ -72,6 +76,8 @@ const CACHE_ROOT =
 const LOCAL_POOL = process.env.FACTORY_LOCAL_POOL || "/Users/thomas/Projects/hc-hw/repos";
 const GH_BIN = process.env.FACTORY_GH || "gh";
 const CONFLICT_TITLE = "dev → main auto-merge 冲突(工厂)";
+const DEVOPS_GITHUB = "hiredchina-com/dev-ops";
+const DEVOPS_CI_CONTEXT = "factory/dev-ops-ci";
 
 // ---- 基础工具 ----
 function ts() {
@@ -205,6 +211,138 @@ function reportConflict(repo) {
   }
 }
 
+// ---- dev-ops 专用状态门: 只允许快进到已测 dev head ----
+function isDevOpsRepo(repo) {
+  return repo.github === DEVOPS_GITHUB;
+}
+
+function gateReject(repo, reason) {
+  const message = `${repo.name}: ⛔ 自动合并门禁拒绝 (${DEVOPS_CI_CONTEXT}): ${reason}; main 未更新`;
+  console.error(`[${ts()}] ${message}`);
+  throw new Error(message);
+}
+
+function sanitizeState(state) {
+  return String(state === undefined || state === null ? "missing" : state)
+    .replace(/[^A-Za-z0-9_.-]/g, "?")
+    .slice(0, 40);
+}
+
+function fetchCommitStatuses(repo, sha) {
+  const endpoint = `repos/${repo.github}/commits/${sha}/statuses?per_page=100`;
+  const res = run(
+    GH_BIN,
+    ["api", "--paginate", "--slurp", endpoint],
+    { allowFail: true }
+  );
+  if (res.code !== 0) {
+    throw new Error(
+      `gh api rc=${res.code}: ${(res.stderr || "").trim().slice(0, 200)}`
+    );
+  }
+  let data;
+  try {
+    data = JSON.parse(res.stdout);
+  } catch {
+    throw new Error("gh api 状态响应不是合法 JSON");
+  }
+  if (!Array.isArray(data)) {
+    throw new Error("gh api 状态响应不是数组");
+  }
+  // gh api --paginate --slurp 输出 [page1, page2, ...]；兼容扁平数组。
+  const pages = data.every((item) => Array.isArray(item));
+  const statuses = pages ? data.flat() : data;
+  if (!statuses.every((item) => item && typeof item === "object" && !Array.isArray(item))) {
+    throw new Error("gh api 状态响应条目非法");
+  }
+  return statuses;
+}
+
+function selectLatestStatus(statuses, context) {
+  let best = null;
+  let bestTime = -Infinity;
+  let bestId = -1n;
+  let bestIndex = Infinity;
+  for (let i = 0; i < statuses.length; i++) {
+    const item = statuses[i];
+    if (!item || item.context !== context) continue;
+    const parsed = Date.parse(item.updated_at || item.created_at || "");
+    const time = Number.isFinite(parsed) ? parsed : -Infinity;
+    let id = -1n;
+    try {
+      if (item.id !== undefined && item.id !== null && item.id !== "") {
+        id = BigInt(String(item.id));
+      }
+    } catch {
+      /* 非数字 id 仅作并列时间戳的次级排序 */
+    }
+    const isNewer =
+      !best ||
+      time > bestTime ||
+      (time === bestTime && id > bestId) ||
+      (time === bestTime && id === bestId && i < bestIndex);
+    if (isNewer) {
+      best = item;
+      bestTime = time;
+      bestId = id;
+      bestIndex = i;
+    }
+  }
+  return best;
+}
+
+function mergeDevOpsFastForward(repo, dir) {
+  const mainBefore = run("git", ["-C", dir, "rev-parse", "origin/main"]).stdout.trim();
+  const devSha = run("git", ["-C", dir, "rev-parse", "origin/dev"]).stdout.trim();
+  if (!/^[0-9a-f]{40}$/.test(devSha) || !/^[0-9a-f]{40}$/.test(mainBefore)) {
+    gateReject(repo, "候选 dev/main SHA 非法");
+  }
+  const mainIsAncestor = run(
+    "git",
+    ["-C", dir, "merge-base", "--is-ancestor", "origin/main", "origin/dev"],
+    { allowFail: true }
+  ).code;
+  if (mainIsAncestor !== 0) {
+    gateReject(
+      repo,
+      "main 不是 dev 的祖先，合并会产生未经 factory/dev-ops-ci 测试的新 merge commit；仅允许快进到已测 dev head"
+    );
+  }
+  let statuses;
+  try {
+    statuses = fetchCommitStatuses(repo, devSha);
+  } catch (e) {
+    gateReject(
+      repo,
+      `无法读取 ${DEVOPS_CI_CONTEXT} 状态（fail closed）: ${e.message.split("\n")[0]}`
+    );
+  }
+  const latest = selectLatestStatus(statuses, DEVOPS_CI_CONTEXT);
+  if (!latest) {
+    gateReject(repo, `候选提交 ${devSha} 缺少 ${DEVOPS_CI_CONTEXT} 状态`);
+  }
+  if (latest.state !== "success") {
+    gateReject(
+      repo,
+      `候选提交 ${devSha} 的 ${DEVOPS_CI_CONTEXT} 最新状态=${sanitizeState(latest.state)}，要求精确 success`
+    );
+  }
+  const currentMain = run("git", ["-C", dir, "rev-parse", "main"]).stdout.trim();
+  if (currentMain !== mainBefore) {
+    gateReject(repo, "本地 main 与 origin/main 不一致，拒绝合并");
+  }
+  run("git", ["-C", dir, "merge", "--ff-only", "origin/dev"]);
+  const mergedSha = run("git", ["-C", dir, "rev-parse", "main"]).stdout.trim();
+  if (mergedSha !== devSha) {
+    gateReject(repo, `快进结果 ${mergedSha} != 已测 dev head ${devSha}`);
+  }
+  // dev-ops 不重试 merge/不生成新提交；push 失败直接抛错，下一轮重新 fetch+验状态。
+  run("git", ["-C", dir, "push", "origin", "main"]);
+  const short = run("git", ["-C", dir, "rev-parse", "--short", "main"]).stdout.trim();
+  log(`${repo.name}: ✓ 已合并并推送 main → ${short} (${DEVOPS_CI_CONTEXT}=success @ ${devSha})`);
+  return "merged";
+}
+
 // ---- 单仓合并:返回 merged | uptodate | conflict ----
 function mergeRepo(repo) {
   const dir = ensureClone(repo);
@@ -223,6 +361,10 @@ function mergeRepo(repo) {
   ).code;
   if (isAncestor === 0) {
     return "uptodate";
+  }
+
+  if (isDevOpsRepo(repo)) {
+    return mergeDevOpsFastForward(repo, dir);
   }
 
   try {
