@@ -9,8 +9,10 @@
  *     完全隔离;上一轮中断/冲突残留自动清理(reset --hard + clean)
  *   - 合并语义与原 GH workflow 一致:checkout -B main origin/main →
  *     merge --no-edit origin/dev → push main;冲突时 abort + 开/追加 gh issue
- *   - **dev-ops 专用状态门**:仅 hiredchina-com/dev-ops 在合并/推送前查询
- *     origin/dev 候选 head 的 factory/dev-ops-ci 最新状态,必须精确 success;
+ *   - **dev-ops 专用状态门**:name=dev-ops 或 github/remote 指向 dev-ops 任一命中
+ *     即进入门禁,目标 github 必须精确为 hiredchina-com/dev-ops(错写/缺失 fail
+ *     closed 拒绝合并);仅对该目标查询 origin/dev 候选 head 的
+ *     factory/dev-ops-ci 最新状态,必须精确 success;
  *     且只允许 main 快进到已测 dev head(main 非 dev 祖先即拒绝,不生成新
  *     merge commit)。其他注册仓保持原行为。查询/API 异常一律 fail closed。
  *   - 单实例锁(mkdir + pid),launchd 轮询重叠时后到者直接退出
@@ -212,8 +214,27 @@ function reportConflict(repo) {
 }
 
 // ---- dev-ops 专用状态门: 只允许快进到已测 dev head ----
-function isDevOpsRepo(repo) {
-  return repo.github === DEVOPS_GITHUB;
+// 任一信号指向 dev-ops 都进入门禁；目标必须精确为 hiredchina-com/dev-ops，
+// name=dev-ops 但 github 错写/缺失时 fail closed，不得退回普通无门禁合并。
+function requiresDevOpsGate(repo) {
+  const name = String(repo.name || "").trim().toLowerCase();
+  const github = String(repo.github || "").trim().toLowerCase();
+  const remote = String(repo.remote || "").trim().toLowerCase();
+  return (
+    name === "dev-ops" ||
+    github === DEVOPS_GITHUB.toLowerCase() ||
+    github.endsWith("/dev-ops") ||
+    /github\.com[:/][^/\s]+\/dev-ops(?:\.git)?$/.test(remote)
+  );
+}
+
+function assertDevOpsTarget(repo) {
+  if (repo.github !== DEVOPS_GITHUB) {
+    gateReject(
+      repo,
+      `注册表目标必须精确为 ${DEVOPS_GITHUB}（实际 github=${sanitizeState(repo.github)}）`
+    );
+  }
 }
 
 function gateReject(repo, reason) {
@@ -292,6 +313,7 @@ function selectLatestStatus(statuses, context) {
 }
 
 function mergeDevOpsFastForward(repo, dir) {
+  assertDevOpsTarget(repo);
   const mainBefore = run("git", ["-C", dir, "rev-parse", "origin/main"]).stdout.trim();
   const devSha = run("git", ["-C", dir, "rev-parse", "origin/dev"]).stdout.trim();
   if (!/^[0-9a-f]{40}$/.test(devSha) || !/^[0-9a-f]{40}$/.test(mainBefore)) {
@@ -345,6 +367,10 @@ function mergeDevOpsFastForward(repo, dir) {
 
 // ---- 单仓合并:返回 merged | uptodate | conflict ----
 function mergeRepo(repo) {
+  const devOpsGate = requiresDevOpsGate(repo);
+  if (devOpsGate) {
+    assertDevOpsTarget(repo);
+  }
   const dir = ensureClone(repo);
   // 清上一轮残留(中断/冲突),保证从 origin 状态确定性出发
   run("git", ["-C", dir, "merge", "--abort"], { allowFail: true });
@@ -363,7 +389,7 @@ function mergeRepo(repo) {
     return "uptodate";
   }
 
-  if (isDevOpsRepo(repo)) {
+  if (devOpsGate) {
     return mergeDevOpsFastForward(repo, dir);
   }
 

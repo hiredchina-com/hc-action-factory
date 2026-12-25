@@ -53,7 +53,7 @@ function runScript(env, args = []) {
  * STUB_GH_API_EXIT 模拟 API 失败。
  */
 function makeRemote(t, name = "t-repo", options = {}) {
-  const github = options.github || `acme/${name}`;
+  const github = options.github !== undefined ? options.github : `acme/${name}`;
   const safeTestName = String(t.name)
     .replace(/[^A-Za-z0-9_-]+/g, "-")
     .slice(0, 48);
@@ -400,4 +400,42 @@ test("非 dev-ops 仓库不触发状态门且不受状态 API 故障影响", (t)
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.equal(remoteSha(fx.origin, "main"), devSha);
   assert.equal(fs.existsSync(fx.ghLog), false, "非 dev-ops 不调用 gh status api / issue");
+});
+
+test("dev-ops 门禁识别: name=dev-ops 但 github 错写/缺失, 或非精确 dev-ops 目标 → fail closed 拒绝", (t) => {
+  const cases = [
+    { label: "name=dev-ops + github 错写", name: "dev-ops", github: "acme/not-dev-ops" },
+    { label: "name=dev-ops + github 缺失", name: "dev-ops", github: "" },
+    { label: "github 指向 dev-ops 但非精确目标", name: "renamed", github: "acme/dev-ops" },
+  ];
+  for (const item of cases) {
+    const fx = makeRemote(t, item.name, { github: item.github });
+    pushDevCommit(fx.seed, fx.origin);
+    const mainBefore = remoteSha(fx.origin, "main");
+    const r = runScript({ ...fx.env, STUB_GH_API_EXIT: "9" });
+    assert.equal(r.status, 1, `${item.label}: ${r.stdout}${r.stderr}`);
+    assert.equal(remoteSha(fx.origin, "main"), mainBefore, `${item.label}: main 不得更新`);
+    const output = `${r.stdout}\n${r.stderr}`;
+    assert.match(output, /自动合并门禁拒绝/, item.label);
+    assert.match(output, /注册表目标必须精确为 hiredchina-com\/dev-ops/, item.label);
+    assert.equal(fs.existsSync(fx.ghLog), false, `${item.label}: 拒绝前不得调用 gh API`);
+  }
+});
+
+test("dev-ops 门禁识别: name 非 dev-ops 但 github 精确指向 hiredchina-com/dev-ops 仍进入门禁", (t) => {
+  const fx = makeRemote(t, "renamed", { github: "hiredchina-com/dev-ops" });
+  const devSha = pushDevCommit(fx.seed, fx.origin);
+  const mainBefore = remoteSha(fx.origin, "main");
+  const statusFile = writeStatusResponse(fx.tmp, [
+    [statusEntry("failure", "2026-12-25T01:00:00Z", 1)],
+  ]);
+  const r = runScript({ ...fx.env, STUB_GH_API_RESPONSE: statusFile });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.equal(remoteSha(fx.origin, "main"), mainBefore);
+  assert.notEqual(remoteSha(fx.origin, "main"), devSha);
+  assert.match(`${r.stdout}\n${r.stderr}`, /自动合并门禁拒绝/);
+  assert.match(
+    fs.readFileSync(fx.ghLog, "utf8"),
+    new RegExp(`commits/${devSha}/statuses\\?per_page=100`)
+  );
 });
