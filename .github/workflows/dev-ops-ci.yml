@@ -117,7 +117,7 @@ jobs:
             fi
           done
           if [ -n "${RUNNER_TEMP:-}" ]; then
-            temp_hits="$(find "$RUNNER_TEMP" -maxdepth 3 -type f -exec grep -IlE 'extraheader|AUTHORIZATION: basic|x-access-token:|gh[pousr]_|github_pat_|https?://[^/@[:space:]]+:[^/@[:space:]]+@' {} + 2>/dev/null || true)"
+            temp_hits="$(find "$RUNNER_TEMP" -maxdepth 3 -type f ! -path "$0" -exec grep -IlE 'extraheader|AUTHORIZATION: basic|x-access-token:|gh[pousr]_|github_pat_|https?://[^/@[:space:]]+:[^/@[:space:]]+@' {} + 2>/dev/null || true)"
             if [ -n "$temp_hits" ]; then
               echo "stage=credential-check result=fail reason=runner-temp-auth"
               exit 1
