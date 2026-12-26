@@ -13,12 +13,19 @@ dev → main 自动合并的 **SSOT**(原 `.github/workflows/auto-merge-dev.yml`
 - 每仓一个持久缓存克隆(`.cache/auto-merge/<name>`),与工作区完全隔离
 - 语义与原 GH workflow 一致:`merge --no-edit` + push;冲突时 abort 并
   开/追加 gh issue;已最新跳过;推送竞态自动重试一次
-- 退出码:0 = 全部成功/已最新,1 = 存在冲突或失败
+- **dev-ops 专用状态门**:合并/推送前读取 `origin/dev` 候选 head 的
+  `factory/dev-ops-ci` 最新状态(同名按最新时间/id),必须精确 `success`;
+  且仅允许 main 快进到已测 dev head(main 非 dev 祖先即拒绝,不生成新 merge
+  commit);缺少/失败/pending/API 异常均 fail closed 不更新 main。注册表
+  `name=dev-ops` 或 `github`/`remote` 指向 dev-ops 任一命中即进入门禁,
+  `github` 必须精确 `hiredchina-com/dev-ops`(错写/缺失 fail closed 拒绝)。
+  其他注册仓保持原语义
+- 退出码:0 = 全部成功/已最新,1 = 存在冲突/失败或状态门拒绝
 
 ```bash
 node scripts/auto-merge-dev.mjs                       # 全部注册仓一轮
 node scripts/auto-merge-dev.mjs --repo hunter-mate    # 单仓
-node --test scripts/auto-merge-dev.test.mjs           # 测试(全本地,4 例)
+node --test scripts/auto-merge-dev.test.mjs           # 测试(全本地,12 例)
 ```
 
 ## scripts/local-pipeline.mjs

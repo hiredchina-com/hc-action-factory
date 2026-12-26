@@ -1,0 +1,301 @@
+name: pipeline/dev-ops-ci
+
+# 私有仓 hiredchina-com/dev-ops 的 PR 专用 CI(独立于公共 pnpm-ci,不接收任意
+# install/scripts/verify/params)。唯一外部入口: repository_dispatch type=dev-ops-ci。
+#
+# 公开输出边界(按真实行为声明,不夸大):
+# - 私有命令原始 stdout/stderr 只写入专有 RUNNER_TEMP 日志并于退出时删除;本
+#   workflow 自己的 run 步骤只输出固定阶段名 + 整数退出码,不主动 echo 私有仓名/
+#   分支/commit/作者/环境。
+# - 但公开仓日志仍可见其他来源: 复用的 .github/actions/report-status/action.yml:54
+#   会 echo "status ... -> <repo>@<sha>", actions/checkout 上游日志也可能打印仓库
+#   名/ref/SHA/提交信息; 公开日志不可撤回(主人已接受该风险)。
+# - ci job 使用 GitHub-hosted ubuntu-latest, permissions: {}; 仅 checkout action
+#   以输入临时接收 FACTORY_PAT 读取私有 SHA, persist-credentials:false 并做残留
+#   检查; 不传 WECOM 等其他 secrets, 不上传 artifact, 不发通知。**不是沙箱**:
+#   env -u 只清理直接子进程继承环境, 同 runner 同 uid 的私有代码仍可能经 /proc
+#   等读取 runner worker 运行时令牌(如 ACTIONS_RUNTIME_TOKEN, 可访问本 run
+#   artifact 服务)或主动外联; 因此不宣称“无任何令牌/无 artifact”。
+# - 唯一聚合检查名 factory/dev-ops-ci: begin pending, finalize 仅在 validate +
+#   begin + ci 全 success 时 success; failure/cancel/skip/timeout 均非绿。
+# - 命令固定(node 22 / pnpm 9.15.9 / frozen install / build / typecheck / 全量
+#   test / verify), 不可由载荷覆盖; payload 合同见 scripts/dev-ops-ci-contract.mjs。
+on:
+  repository_dispatch:
+    types: [dev-ops-ci]
+
+permissions: {}
+
+jobs:
+  validate:
+    name: validate dispatch payload
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    outputs:
+      repository: ${{ steps.v.outputs.repository }}
+      sha: ${{ steps.v.outputs.sha }}
+    steps:
+      - name: Checkout factory contract (trusted dispatch SHA)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Validate payload (strict schema)
+        id: v
+        env:
+          PAYLOAD_JSON: ${{ toJSON(github.event.client_payload) }}
+        run: node scripts/dev-ops-ci-contract.mjs validate
+
+  begin:
+    name: begin (pending status)
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - name: Checkout factory actions (trusted dispatch SHA)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Mark aggregate check pending
+        uses: ./.github/actions/report-status
+        with:
+          token: ${{ secrets.FACTORY_PAT }}
+          repository: ${{ needs.validate.outputs.repository }}
+          sha: ${{ needs.validate.outputs.sha }}
+          state: pending
+          context: factory/dev-ops-ci
+          description: "dev-ops-ci: pending"
+
+  ci:
+    name: "private checks (GitHub-hosted, permissions: {})"
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 45
+    env:
+      CI: "1"
+    steps:
+      - name: Checkout target repository at validated SHA
+        uses: actions/checkout@v4
+        with:
+          repository: hiredchina-com/dev-ops
+          ref: ${{ needs.validate.outputs.sha }}
+          token: ${{ secrets.FACTORY_PAT }}
+          fetch-depth: 1
+          persist-credentials: false
+          show-progress: false
+          submodules: false
+          lfs: false
+
+      - name: Verify no credentials left in checkout
+        run: |
+          set -euo pipefail
+          git config --local --unset-all 'http.https://github.com/.extraheader' 2>/dev/null || true
+          if git config --local --get-regexp '^(http\..*\.extraheader|http\..*\.proxy|credential\..*|url\..*\.insteadof)$' >/dev/null 2>&1; then
+            echo "stage=credential-check result=fail reason=local-git-auth"
+            exit 1
+          fi
+          if grep -Eq 'https?://[^/@[:space:]]+:[^/@[:space:]]+@|x-access-token:|gh[pousr]_|github_pat_' .git/config 2>/dev/null; then
+            echo "stage=credential-check result=fail reason=config-secret"
+            exit 1
+          fi
+          if [ -s "${HOME:-/root}/.git-credentials" ]; then
+            echo "stage=credential-check result=fail reason=credentials-file"
+            exit 1
+          fi
+          for cfg in "${GIT_CONFIG_GLOBAL:-}" "${GIT_CONFIG_SYSTEM:-}"; do
+            if [ -n "$cfg" ] && [ -f "$cfg" ] && grep -Eq 'extraheader|AUTHORIZATION: basic|x-access-token:|gh[pousr]_|github_pat_|https?://[^/@[:space:]]+:[^/@[:space:]]+@' "$cfg" 2>/dev/null; then
+              echo "stage=credential-check result=fail reason=temp-gitconfig"
+              exit 1
+            fi
+          done
+          if [ -n "${RUNNER_TEMP:-}" ]; then
+            temp_hits="$(find "$RUNNER_TEMP" -maxdepth 3 -type f -exec grep -IlE 'extraheader|AUTHORIZATION: basic|x-access-token:|gh[pousr]_|github_pat_|https?://[^/@[:space:]]+:[^/@[:space:]]+@' {} + 2>/dev/null || true)"
+            if [ -n "$temp_hits" ]; then
+              echo "stage=credential-check result=fail reason=runner-temp-auth"
+              exit 1
+            fi
+          fi
+          if git config --show-origin --get-regexp '^http\..*\.extraheader$' >/dev/null 2>&1; then
+            echo "stage=credential-check result=fail reason=effective-git-auth"
+            exit 1
+          fi
+          echo "stage=credential-check result=pass exit=0"
+
+      - name: Setup pnpm (fixed 9.15.9)
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+          run_install: false
+
+      - name: Setup Node (fixed 22)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install root dependencies (quiet)
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/dev-ops-ci-install.log"
+          trap 'rm -f "$log"' EXIT
+          rc=0
+          env -u GITHUB_TOKEN -u GH_TOKEN -u FACTORY_PAT -u WECOM_WEBHOOK_URL \
+            -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL \
+            -u ACTIONS_RESULTS_URL -u GITHUB_ENV -u GITHUB_OUTPUT \
+            -u GITHUB_STEP_SUMMARY -u GITHUB_PATH \
+            pnpm install --frozen-lockfile >"$log" 2>&1 || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "stage=install result=pass exit=0"
+          else
+            echo "stage=install result=fail exit=$rc"
+            exit "$rc"
+          fi
+
+      - name: Install web dependencies (quiet)
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/dev-ops-ci-web-install.log"
+          trap 'rm -f "$log"' EXIT
+          rc=0
+          env -u GITHUB_TOKEN -u GH_TOKEN -u FACTORY_PAT -u WECOM_WEBHOOK_URL \
+            -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL \
+            -u ACTIONS_RESULTS_URL -u GITHUB_ENV -u GITHUB_OUTPUT \
+            -u GITHUB_STEP_SUMMARY -u GITHUB_PATH \
+            pnpm --dir web install --frozen-lockfile >"$log" 2>&1 || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "stage=web-install result=pass exit=0"
+          else
+            echo "stage=web-install result=fail exit=$rc"
+            exit "$rc"
+          fi
+
+      - name: Build (quiet)
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/dev-ops-ci-build.log"
+          trap 'rm -f "$log"' EXIT
+          rc=0
+          env -u GITHUB_TOKEN -u GH_TOKEN -u FACTORY_PAT -u WECOM_WEBHOOK_URL \
+            -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL \
+            -u ACTIONS_RESULTS_URL -u GITHUB_ENV -u GITHUB_OUTPUT \
+            -u GITHUB_STEP_SUMMARY -u GITHUB_PATH \
+            pnpm run build >"$log" 2>&1 || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "stage=build result=pass exit=0"
+          else
+            echo "stage=build result=fail exit=$rc"
+            exit "$rc"
+          fi
+
+      - name: Build web (quiet)
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/dev-ops-ci-web-build.log"
+          trap 'rm -f "$log"' EXIT
+          rc=0
+          env -u GITHUB_TOKEN -u GH_TOKEN -u FACTORY_PAT -u WECOM_WEBHOOK_URL \
+            -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL \
+            -u ACTIONS_RESULTS_URL -u GITHUB_ENV -u GITHUB_OUTPUT \
+            -u GITHUB_STEP_SUMMARY -u GITHUB_PATH \
+            pnpm --dir web build >"$log" 2>&1 || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "stage=web-build result=pass exit=0"
+          else
+            echo "stage=web-build result=fail exit=$rc"
+            exit "$rc"
+          fi
+
+      - name: Typecheck (quiet)
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/dev-ops-ci-typecheck.log"
+          trap 'rm -f "$log"' EXIT
+          rc=0
+          env -u GITHUB_TOKEN -u GH_TOKEN -u FACTORY_PAT -u WECOM_WEBHOOK_URL \
+            -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL \
+            -u ACTIONS_RESULTS_URL -u GITHUB_ENV -u GITHUB_OUTPUT \
+            -u GITHUB_STEP_SUMMARY -u GITHUB_PATH \
+            pnpm run typecheck >"$log" 2>&1 || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "stage=typecheck result=pass exit=0"
+          else
+            echo "stage=typecheck result=fail exit=$rc"
+            exit "$rc"
+          fi
+
+      - name: Test full suite (quiet)
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/dev-ops-ci-test.log"
+          trap 'rm -f "$log"' EXIT
+          rc=0
+          env -u GITHUB_TOKEN -u GH_TOKEN -u FACTORY_PAT -u WECOM_WEBHOOK_URL \
+            -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL \
+            -u ACTIONS_RESULTS_URL -u GITHUB_ENV -u GITHUB_OUTPUT \
+            -u GITHUB_STEP_SUMMARY -u GITHUB_PATH \
+            pnpm test >"$log" 2>&1 || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "stage=test result=pass exit=0"
+          else
+            echo "stage=test result=fail exit=$rc"
+            exit "$rc"
+          fi
+
+      - name: Verify (quiet)
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/dev-ops-ci-verify.log"
+          trap 'rm -f "$log"' EXIT
+          rc=0
+          env -u GITHUB_TOKEN -u GH_TOKEN -u FACTORY_PAT -u WECOM_WEBHOOK_URL \
+            -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_CACHE_URL \
+            -u ACTIONS_RESULTS_URL -u GITHUB_ENV -u GITHUB_OUTPUT \
+            -u GITHUB_STEP_SUMMARY -u GITHUB_PATH \
+            pnpm run verify >"$log" 2>&1 || rc=$?
+          if [ "$rc" -eq 0 ]; then
+            echo "stage=verify result=pass exit=0"
+          else
+            echo "stage=verify result=fail exit=$rc"
+            exit "$rc"
+          fi
+
+  finalize:
+    name: finalize (single aggregate status)
+    needs: [validate, begin, ci]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - name: Checkout factory actions (trusted dispatch SHA)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Resolve final aggregate state
+        id: state
+        env:
+          VALIDATE_RESULT: ${{ needs.validate.result }}
+          BEGIN_RESULT: ${{ needs.begin.result }}
+          CI_RESULT: ${{ needs.ci.result }}
+        run: node scripts/dev-ops-ci-contract.mjs resolve-state
+
+      - name: Publish aggregate status (once)
+        if: steps.state.outputs.report == 'true'
+        uses: ./.github/actions/report-status
+        with:
+          token: ${{ secrets.FACTORY_PAT }}
+          repository: ${{ needs.validate.outputs.repository }}
+          sha: ${{ needs.validate.outputs.sha }}
+          state: ${{ steps.state.outputs.state }}
+          context: factory/dev-ops-ci
+          description: ${{ steps.state.outputs.description }}
