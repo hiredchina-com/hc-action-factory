@@ -521,6 +521,34 @@ test('post-checkout credential check scrubs extraheader and fails closed on resi
 
   res = execCheck();
   assert.equal(res.status, 0, 'clean runner temp/local/global state passes again');
+
+  // GitHub Actions writes this step's own script into $RUNNER_TEMP and executes it
+  // as $0; its text contains the literal patterns, so only that exact file may be
+  // excluded. Any other script/file in $RUNNER_TEMP must still fail closed.
+  const selfScript = path.join(runnerTemp, '11111111-2222-3333-4444-555555555555.sh');
+  fs.writeFileSync(selfScript, run);
+  const execScriptFile = () =>
+    spawnSync('/bin/bash', ['-euo', 'pipefail', selfScript], {
+      cwd: repo,
+      encoding: 'utf8',
+      timeout: 15_000,
+      env: { PATH: process.env.PATH, HOME: home, RUNNER_TEMP: runnerTemp },
+    });
+
+  res = execScriptFile();
+  assert.equal(res.status, 0, `own step script in RUNNER_TEMP is excluded: ${res.stdout}${res.stderr}`);
+  assert.match(res.stdout, /stage=credential-check result=pass exit=0/);
+
+  const otherScript = path.join(runnerTemp, '99999999-8888-7777-6666-555555555555.sh');
+  fs.writeFileSync(otherScript, '#!/bin/bash\n# AUTHORIZATION: basic SENTINEL_OTHER_SCRIPT\n');
+  res = execScriptFile();
+  assert.equal(res.status, 1, 'another script in RUNNER_TEMP is still scanned');
+  assert.match(res.stdout, /stage=credential-check result=fail reason=runner-temp-auth/);
+  assert.equal(res.stdout.includes('SENTINEL_OTHER_SCRIPT'), false);
+  fs.rmSync(otherScript);
+
+  res = execScriptFile();
+  assert.equal(res.status, 0, 'own step script excluded again once other residue is gone');
   console.log('ok - checkout credential scrub/fail-closed executable contract (global/temp included)');
 });
 
