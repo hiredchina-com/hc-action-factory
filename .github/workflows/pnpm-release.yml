@@ -247,16 +247,21 @@ jobs:
             fi
             ANY=1
             # Registry readback is a hard release gate: a publish exit code alone is not an effect.
-            # npm 索引传播可能超过 60s(hm 0.1.47 run 50242004484 约 75s 才可见);24 次尝试、
-            # 线性退避 5s→30s ≈ 10min 预算,吃满常规传播延迟;仍失败=真问题,硬失败留痕。
+            # npm 索引传播是异步的:hm 0.1.47 run 50242004484 约 75s 可见;hm 0.1.50 run 52342850903
+            # 实测约 25m15s(17:06:12Z publish 成功,17:31:27Z registry 可见),旧 24 次/≈10m45s 预算误判失败。
+            # 72 次尝试、线性退避 5s→30s:5+10+15+20+25+30×67 = 2085s(≈34m45s,约为实测延迟 1.38 倍);
+            # 仍失败=真未确认,硬失败留痕;带外提示「半成功」(publish 退出 0 但读回未确认),不当作成功。
             READBACK_VERSION=""
-            for attempt in $(seq 1 24); do
+            for attempt in $(seq 1 72); do
               READBACK_VERSION=$(npm view "${NAME}@${VER}" version 2>/dev/null || true)
               [ "$READBACK_VERSION" = "$VER" ] && break
               sleep $(( attempt*5 < 30 ? attempt*5 : 30 ))
             done
             if [ "$READBACK_VERSION" != "$VER" ]; then
-              echo "✗ npm registry readback did not confirm ${NAME}@${VER}" >&2
+              echo "✗ npm registry readback did not confirm ${NAME}@${VER} after 72 attempts (~34m45s budget)" >&2
+              echo "  half-success: npm publish exited 0 but registry visibility is unconfirmed (last readback: ${READBACK_VERSION:-<empty/E404>})" >&2
+              echo "  hard failure, not success: do not blindly re-publish. First check: npm view ${NAME}@${VER} version dist.integrity" >&2
+              echo "  if the version appears later with matching integrity, finish the release manually; a re-run skips versions already visible in registry." >&2
               exit 1
             fi
           done
@@ -569,15 +574,22 @@ jobs:
             fi
             echo "== publishing exact artifact ${NAME}@${VERSION} =="
             npm publish "$TARBALL" --access public --registry "$REGISTRY" --tag latest
-            # npm 索引传播可能超过 60s(hm 0.1.47 run 50242004484 约 75s 才可见);24 次尝试、
-            # 线性退避 5s→30s ≈ 10min 预算,吃满常规传播延迟;仍失败=真问题,硬失败留痕。
+            # npm 索引传播是异步的:hm 0.1.47 run 50242004484 约 75s 可见;hm 0.1.50 run 52342850903
+            # 实测约 25m15s,旧 24 次/≈10m45s 预算误判失败;72 次尝试、线性退避 5s→30s ≈34m45s
+            # (与 publish job 预算一致);仍失败=真未确认,硬失败留痕,不当作成功。
             READBACK_VERSION=""
-            for attempt in $(seq 1 24); do
+            for attempt in $(seq 1 72); do
               READBACK_VERSION=$(npm view "${NAME}@${VERSION}" version --registry "$REGISTRY" 2>/dev/null || true)
               [ "$READBACK_VERSION" = "$VERSION" ] && break
               sleep $(( attempt*5 < 30 ? attempt*5 : 30 ))
             done
-            test "$READBACK_VERSION" = "$VERSION" || { echo "✗ npm registry readback did not confirm ${NAME}@${VERSION}" >&2; exit 1; }
+            if [ "$READBACK_VERSION" != "$VERSION" ]; then
+              echo "✗ npm registry readback did not confirm ${NAME}@${VERSION} after 72 attempts (~34m45s budget)" >&2
+              echo "  half-success: npm publish exited 0 but registry visibility is unconfirmed (last readback: ${READBACK_VERSION:-<empty/E404>})" >&2
+              echo "  hard failure, not success: do not blindly re-publish. First check: npm view ${NAME}@${VERSION} dist.integrity --registry $REGISTRY" >&2
+              echo "  if the version appears later with matching Build tarball sha512, finish the release manually; a re-run skips versions already visible with matching integrity." >&2
+              exit 1
+            fi
           done < <(jq -c '.packages[]' "$CONTRACT")
 
   release:

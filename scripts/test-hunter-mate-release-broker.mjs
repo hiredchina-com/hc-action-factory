@@ -268,36 +268,59 @@ function runPreflight(fx, state) {
 console.log('ok - integrity preflight dry-runs all packages before publish; E404 is unpublished, mismatch/unreadable/network error fail closed');
 
 // runbook(release-runbook/SKILL.md)记录「npm 可见延迟可达 75s+」;12-18 run 50242004484
-// 的 12×5s=60s 预算正是因此超时。回读预算下限必须 ≥ runbook 延迟且严格大于 60s。
+// 的 12×5s=60s 预算正是因此超时。hm 0.1.50 run 52342850903 实测 npm publish 成功后约
+// 25m15s(1515s)registry 才可见,旧 24 次/645s 预算再次误判失败。回读预算下限必须
+// ≥30min(1800s)且覆盖实测异步延迟;两处 npm 读回循环保持一致。
 const RUNBOOK_NPM_VISIBILITY_DELAY_SEC = 75;
+const MEASURED_ASYNC_VISIBILITY_DELAY_SEC = 25 * 60 + 15; // 1515s, hm 0.1.50 run 52342850903
 const LEGACY_READBACK_BUDGET_SEC = 12 * 5;
+const OLD_FACTORY_READBACK_BUDGET_SEC = 645; // 24 次、5s→30s 线性退避 ≈10m45s
+const REQUIRED_READBACK_BUDGET_SEC = 30 * 60; // 1800s
 function assertReadbackBudget(label, script) {
   const loops = [...script.matchAll(/for attempt in \$\(seq 1 (\d+)\); do/g)];
-  assert(loops.length >= 1, `${label} has a registry readback loop`);
-  for (const [, count] of loops) {
-    assert(Number(count) >= 24, `${label} readback attempts must be >= 24 (got ${count})`);
-  }
+  assert.equal(loops.length, 1, `${label} has exactly one registry readback loop`);
+  const [count] = loops[0].slice(1);
+  const attempts = Number(count);
+  assert(attempts >= 24, `${label} readback attempts must be >= 24 (got ${count})`);
   assert.match(script, /sleep \$\(\( attempt\*5 < 30 \? attempt\*5 : 30 \)\)/, `${label} readback uses linear backoff 5s->30s`);
   assert(!/sleep 5(\s|$)/.test(script), `${label} readback no longer uses fixed 5s sleeps`);
   assert(!/seq 1 12\b/.test(script), `${label} readback no longer stops at 12 attempts`);
   assert.match(script, /npm registry readback did not confirm/, `${label} readback remains a hard release gate`);
+  assert.match(script, /half-success: npm publish exited 0 but registry visibility is unconfirmed/, `${label} labels unconfirmed readback as half-success, not success`);
+  assert.match(script, /hard failure, not success/, `${label} half-success outcome stays a hard failure`);
+  assert.match(script, /do not blindly re-publish/, `${label} half-success message gives a safe next step`);
+  assert.match(script, /npm view \$\{NAME\}@\$\{(?:VER|VERSION)\} (?:version )?dist\.integrity/, `${label} half-success message suggests verifying dist.integrity`);
   assert.match(script, /75s/, `${label} readback comment records the measured 75s visibility delay`);
-  const [count] = loops[0].slice(1);
+  assert.match(script, /25m15s/, `${label} readback comment records the measured 25m15s async visibility delay`);
+  assert.match(script, /52342850903/, `${label} readback comment records the 0.1.50 run id`);
   let budgetSec = 0;
-  for (let attempt = 1; attempt <= Number(count); attempt++) {
+  for (let attempt = 1; attempt <= attempts; attempt++) {
     budgetSec += Math.min(attempt * 5, 30);
   }
-  assert.equal(budgetSec, 645, `${label} readback budget stays 645s for 24 attempts`);
+  assert(
+    budgetSec >= REQUIRED_READBACK_BUDGET_SEC,
+    `${label} readback budget ${budgetSec}s must be >= 30min (${REQUIRED_READBACK_BUDGET_SEC}s)`,
+  );
+  assert(
+    budgetSec >= MEASURED_ASYNC_VISIBILITY_DELAY_SEC,
+    `${label} readback budget ${budgetSec}s must cover measured npm visibility delay >= ${MEASURED_ASYNC_VISIBILITY_DELAY_SEC}s`,
+  );
+  assert(
+    budgetSec > OLD_FACTORY_READBACK_BUDGET_SEC,
+    `${label} readback budget ${budgetSec}s must exceed the old 24-attempt ${OLD_FACTORY_READBACK_BUDGET_SEC}s budget that misjudged 0.1.50`,
+  );
   assert(budgetSec >= RUNBOOK_NPM_VISIBILITY_DELAY_SEC, `${label} readback budget ${budgetSec}s must cover runbook npm visibility delay >= ${RUNBOOK_NPM_VISIBILITY_DELAY_SEC}s`);
   assert(budgetSec > LEGACY_READBACK_BUDGET_SEC, `${label} readback budget must exceed the 12x5s=60s legacy budget that timed out`);
+  return { attempts, budgetSec };
 }
 
 assert(publishJob.includes('npm view "${NAME}@${VERSION}" version --registry "$REGISTRY"'), 'Publish still reads back the exact version from the pinned registry');
-assertReadbackBudget('hunter-mate-publish', publishJob);
+const hunterMateBudget = assertReadbackBudget('hunter-mate-publish', publishJob);
 const perPackagePublish = workflowStep(workflow, 'Publish (per-package, skip existing)');
 assert(perPackagePublish.includes('npm view "${NAME}@${VER}" version'), 'Per-package publish still reads back the exact version');
-assertReadbackBudget('publish (per-package)', perPackagePublish);
-console.log('ok - registry readback budget is 24+ attempts with 5s->30s linear backoff');
+const perPackageBudget = assertReadbackBudget('publish (per-package)', perPackagePublish);
+assert.deepEqual(perPackageBudget, hunterMateBudget, 'both npm readback loops keep the same attempts and budget');
+console.log(`ok - registry readback budget is ${hunterMateBudget.attempts} attempts/${hunterMateBudget.budgetSec}s (>=30min, covers measured 25m15s) with 5s->30s linear backoff`);
 
 assert.equal(renderContract(), `${JSON.stringify(HUNTER_MATE_RELEASE_CONTRACT, null, 2)}\n`);
 assert.deepEqual(HUNTER_MATE_RELEASE_CONTRACT.packages, [

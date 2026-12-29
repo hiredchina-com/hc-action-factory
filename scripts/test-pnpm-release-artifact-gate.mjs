@@ -41,6 +41,7 @@ const mockNpm = `#!/usr/bin/env node
 const fs=require('node:fs'); const path=require('node:path');
 const root=process.env.FIXTURE_ROOT; const command=process.argv[2];
 if(command==='view') {
+  if(fs.existsSync(path.join(root,'published.json'))) fs.appendFileSync(path.join(root,'readback.log'),'view\\n');
   if(process.env.REGISTRY_READBACK_FAIL==='1') process.exit(1);
   if(fs.existsSync(path.join(root,'published.json'))) { process.stdout.write('9.9.9\\n'); process.exit(0); }
   process.exit(1);
@@ -119,9 +120,18 @@ assert.match(result.stderr, /recursive publish is forbidden/);
 assert(!fs.existsSync(path.join(fixtureRoot, 'pnpm.log')), 'recursive guard must stop before pnpm publish');
 console.log('ok - hunter-mate recursive publish is rejected');
 
+fs.rmSync(path.join(fixtureRoot, 'readback.log'), { force: true });
 result = run(perPackage, { REGISTRY_READBACK_FAIL: '1' });
 assert.notEqual(result.status, 0, 'registry readback failure must fail the release');
 assert.match(result.stderr, /npm registry readback did not confirm/, JSON.stringify({ status: result.status, error: result.error?.message, stdout: result.stdout, stderr: result.stderr }));
+assert.match(result.stderr, /after 72 attempts \(~34m45s budget\)/, 'unconfirmed readback reports the extended budget');
+assert.match(result.stderr, /half-success: npm publish exited 0 but registry visibility is unconfirmed/, 'unconfirmed readback is reported as half-success, never as success');
+assert.match(result.stderr, /npm view hunter-mate@9\.9\.9 version dist\.integrity/, 'half-success message gives a reproducible verification command');
+assert.equal(
+  fs.readFileSync(path.join(fixtureRoot, 'readback.log'), 'utf8').trim().split('\n').length,
+  72,
+  'readback polls the registry the full 72-attempt budget before hard-failing',
+);
 assert(fs.existsSync(path.join(fixtureRoot, 'published.json')), 'this replay must reach npm publish before readback fails');
-console.log('ok - publish exit 0 without registry readback is rejected');
+console.log('ok - publish exit 0 without registry readback is rejected after 72 attempts (~34m45s) as half-success');
 fs.rmSync(fixtureRoot, { recursive: true, force: true });
